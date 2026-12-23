@@ -2,6 +2,7 @@ package infra
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	"context"
@@ -48,8 +49,8 @@ func SendTableComparisonSlackNotification(ctx context.Context, sc config.SyncCon
 	}
 
 	yesterday := yesterdayStart.Format("2006-01-02")
-	message := fmt.Sprintf("%s Daily Data Comparison\n\nTask ID: %d\nDate: %s (JST)\nType: MONGODB\n\n%s %s.%s → %s.%s\nSource: %d\nTarget: %d\nDifference: %d",
-		status, sc.ID, yesterday, status, srcDB, srcTable, tgtDB, tgtTable, srcCount, tgtCount, difference)
+	message := fmt.Sprintf("%s Daily Data Comparison\n\nTask ID: %d\nDate: %s (JST)\nType: %s\n\n%s %s.%s → %s.%s\nSource: %d\nTarget: %d\nDifference: %d",
+		status, sc.ID, yesterday, strings.ToUpper(sc.Type), status, srcDB, srcTable, tgtDB, tgtTable, srcCount, tgtCount, difference)
 
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

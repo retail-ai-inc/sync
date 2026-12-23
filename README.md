@@ -146,7 +146,9 @@ Upon restart, the tool resumes from the stored state (resume token for MongoDB, 
   - Emptying or dropping a partition on the source is passed over and logged; the documents stay. Truncating or dropping the table, dropping a column, and exchanging a partition stop the task.
   - Deletes are replicated unless the table sets `ignoreDeleteOps`. Set it for an archive.
   - The first copy reads small batches in primary key order and resumes where it stopped. Keep the source's binlog for longer than the copy takes.
-  - Row counts, consistency checks and task progress do not cover this task type yet.
+  - With row count monitoring on, a table that names a date column is in the daily summary, as for MongoDB: at 00:05 JST yesterday's rows are counted on both sides and the result is sent to Slack. Name the column in the table's settings, and index it on the collection:
+    `"countQuery": {"conditions": [{"table": "orders", "field": "order_date", "operator": "dateRange", "value": "daily"}]}`
+  - The per-minute row counts, consistency checks and task progress do not cover this task type yet.
 - PostgreSQL: PostgreSQL incremental sync requires logical replication enabled with a replication slot.
 - Redis: Redis sync supports standalone, Sentinel and Cluster setups. Keyspace notifications are not a durable log, so a periodic full reconciliation pass is what makes the copy converge; Redis has no offset to resume from after an interruption.
 

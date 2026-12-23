@@ -11,6 +11,7 @@ import (
 	"context"
 
 	"github.com/retail-ai-inc/sync/internal/platform/config"
+	"github.com/retail-ai-inc/sync/internal/platform/dsn"
 	"github.com/sirupsen/logrus"
 )
 
@@ -125,6 +126,9 @@ func logYesterdayDataVolume(ctx context.Context, cfg *config.Config, log *logrus
 		switch strings.ToLower(sc.Type) {
 		case "mongodb":
 			infra.LogYesterdayMongoDBVolume(ctx, sc, log, yesterdayStart, yesterdayEnd)
+			covered = append(covered, strconv.Itoa(sc.ID))
+		case dsn.MySQLToMongoDB:
+			infra.LogYesterdayMySQLToMongoDBVolume(ctx, sc, log, yesterdayStart, yesterdayEnd)
 			covered = append(covered, strconv.Itoa(sc.ID))
 		default:
 			skipped = append(skipped, fmt.Sprintf("%d (%s)", sc.ID, sc.Type))

@@ -114,14 +114,14 @@ func TestADifferenceIsReportedToSlack(t *testing.T) {
 	url, posted := webhook(t)
 	seedGlobalConfig(t, url, "#dr")
 
-	SendTableComparisonSlackNotification(context.Background(), config.SyncConfig{ID: 7},
+	SendTableComparisonSlackNotification(context.Background(), config.SyncConfig{ID: 7, Type: "mysql-mongodb"},
 		"shop", "orders", "shop", "orders", 100, 90,
 		time.Date(2026, 8, 21, 0, 0, 0, 0, time.UTC), logger)
 
 	payload := awaitPost(t, posted)
 
 	text, _ := payload["text"].(string)
-	for _, want := range []string{"Task ID: 7", "shop.orders", "Source: 100", "Target: 90", "Difference: 10"} {
+	for _, want := range []string{"Task ID: 7", "Type: MYSQL-MONGODB", "shop.orders", "Source: 100", "Target: 90", "Difference: 10"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("message = %q, want it to carry %q", text, want)
 		}
