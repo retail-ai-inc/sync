@@ -502,6 +502,9 @@ type binlogCheckpoint struct {
 	// reachable by repointing a task at another source, and by a task id being
 	// reused after the configuration database is restored from a backup.
 	Source string `json:"source,omitempty"`
+	// Shapes is what the replicated tables looked like at this position, for a
+	// target that is not SQL. See shape.go.
+	Shapes string `json:"shapes,omitempty"`
 }
 
 func (c *binlogCheckpoint) position() mysql.Position {

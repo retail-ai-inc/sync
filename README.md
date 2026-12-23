@@ -143,9 +143,21 @@ Upon restart, the tool resumes from the stored state (resume token for MongoDB, 
 - MySQL/MariaDB: MySQL/MariaDB binlog-based incremental sync requires ROW binlog format and `binlog_row_image=FULL`. With `MINIMAL` the binlog carries only the changed columns, which cannot be told apart from real NULLs, so a task refuses to start rather than write NULL over columns nobody touched.
 - MySQL to MongoDB (task type `mysql-mongodb`): Each row becomes one document with the table's column names. The task must list its tables.
   - `DECIMAL` is stored as `Decimal128`, integers as `long`, and dates and times as UTC dates. A date holds milliseconds, so a `DATETIME` or `TIMESTAMP` finer than that also gets a `<column>Raw` field with the full text. A value with no exact equivalent stops the task.
-  - Emptying or dropping a partition on the source is passed over and logged; the documents stay. Truncating or dropping the table, dropping a column, and exchanging a partition stop the task.
+  - The source account reads the database and its binlog, and writes one small table there, which keeps two tasks from replicating against each other. The target account needs `readWrite` on its database:
+    ```sql
+    GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO 'sync'@'%';
+    GRANT SELECT ON shop.* TO 'sync'@'%';
+    GRANT CREATE, INSERT, UPDATE, DELETE ON shop._sync_direction_lock TO 'sync'@'%';
+    ```
+  - Emptying or dropping a partition on the source is passed over and logged; the documents stay. Truncating or dropping the table, dropping or renaming a column, and exchanging a partition stop the task.
+  - Do not empty or drop partitions until the first copy has finished: rows cleared before the copy reaches them are in neither the copy nor the binlog. Rows removed with `DELETE` meanwhile are kept, and reorganizing partitions is safe.
+  - A column added with a default reaches a document with the next change to its row. To give it to the older ones: `db.orders.updateMany({memo: {$exists: false}}, {$set: {memo: "none"}})`.
+  - A source transaction of more than 2,000 rows is written as several on the target, so a reader there can see part of it for a while.
+  - These stop the task, because the binlog does not hold enough to follow them: a session that logs statements or partial rows (`binlog_format`, `binlog_row_image`), rows changed in an XA transaction, a foreign key that changes the table's own rows (`CASCADE`, `SET NULL`), and a source restored to an earlier time.
+  - These are not noticed: documents edited on the target by hand, and one auto-increment value given by hand to rows in two partitions, which share a document.
   - Deletes are replicated unless the table sets `ignoreDeleteOps`. Set it for an archive.
   - The first copy reads small batches in primary key order and resumes where it stopped. Keep the source's binlog for longer than the copy takes.
+  - When the source's binlog no longer reaches back to where the task stopped, the task stops and says so. Delete the task and create it again: it copies the table once more over the documents that are there and removes none. Rows that were written and cleared on the source while the task was stopped are in neither, so check for those first.
   - With row count monitoring on, a table that names a date column is in the daily summary, as for MongoDB: at 00:05 JST yesterday's rows are counted on both sides and the result is sent to Slack. Name the column in the table's settings, and index it on the collection:
     `"countQuery": {"conditions": [{"table": "orders", "field": "order_date", "operator": "dateRange", "value": "daily"}]}`
   - The per-minute row counts, consistency checks and task progress do not cover this task type yet.

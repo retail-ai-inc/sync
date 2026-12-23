@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"io"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/retail-ai-inc/sync/internal/platform/config"
 	"github.com/retail-ai-inc/sync/internal/platform/metrics"
 	"github.com/retail-ai-inc/sync/internal/platform/slack"
 	"github.com/sirupsen/logrus"
@@ -164,7 +166,7 @@ func TestASlackFailureDoesNotStopTheCheck(t *testing.T) {
 
 func TestStartLagAlertingStopsWithItsContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
-	StartLagAlerting(ctx, nil, quiet())
+	StartLagAlerting(ctx, nil, quiet(), func() []config.SyncConfig { return nil })
 	cancel()
 	// Nothing to assert beyond it not panicking or blocking.
 }
@@ -273,5 +275,75 @@ func TestASlackFailureDoesNotStopTheDeadLetterCheck(t *testing.T) {
 	if alerted := checkDeadLetters(context.Background(), n, quiet(),
 		map[string]time.Time{}, time.Now()); len(alerted) != 1 {
 		t.Errorf("alerts = %v, want the check to have carried on", alerted)
+	}
+}
+
+// stoppedFor sets how a task stands and returns what is said about it over the
+// given times after now.
+func stoppedFor(t *testing.T, id int, enabled, blocked, up bool, after ...time.Duration) []string {
+	t.Helper()
+
+	labels := metrics.Labels{"task": strconv.Itoa(id), "engine": "mysql"}
+	metrics.SetTaskBlocked(labels, blocked)
+	metrics.SetTaskUp(labels, up)
+	t.Cleanup(func() { metrics.Default.Forget(labels) })
+
+	n := &recordingNotifier{configured: true}
+	task := config.SyncConfig{ID: id, Enable: enabled, Type: "mysql", TaskName: "ledger",
+		SourceConnection: "u:hunter2@tcp(tokyo:3306)/shop", TargetConnection: "u:hunter2@tcp(osaka:3306)/shop"}
+	last, down, now := map[string]time.Time{}, map[string]time.Time{}, time.Now()
+	for _, d := range after {
+		checkStopped(context.Background(), n, quiet(), []config.SyncConfig{task}, last, down, now.Add(d))
+	}
+	return n.messages
+}
+
+func TestATaskThatStoppedForGoodIsReportedAtOnce(t *testing.T) {
+	said := stoppedFor(t, 9101, true, true, false, 0, time.Minute)
+	if len(said) != 1 {
+		t.Fatalf("said %d things, want one within the cooldown: %q", len(said), said)
+	}
+	for _, want := range []string{"will not restart by itself", "Task: 9101", "ledger", "tokyo:3306/shop"} {
+		if !strings.Contains(said[0], want) {
+			t.Errorf("message %q does not carry %q", said[0], want)
+		}
+	}
+	if strings.Contains(said[0], "hunter2") {
+		t.Error("the message carries a password")
+	}
+}
+
+func TestATaskThatKeepsRestartingIsReportedOnceItHasLasted(t *testing.T) {
+	if said := stoppedFor(t, 9102, true, false, false, 0, time.Minute); len(said) != 0 {
+		t.Errorf("a task down for a minute was reported: %q", said)
+	}
+	if said := stoppedFor(t, 9103, true, false, false, 0, (defaultLagAlertSeconds+1)*time.Second); len(said) != 1 {
+		t.Errorf("a task down for longer than the threshold said %q, want one message", said)
+	}
+}
+
+func TestARunningOrDisabledTaskIsNotReportedAsStopped(t *testing.T) {
+	if said := stoppedFor(t, 9104, true, false, true, 0, time.Hour); len(said) != 0 {
+		t.Errorf("a running task was reported: %q", said)
+	}
+	if said := stoppedFor(t, 9105, false, false, false, 0, time.Hour); len(said) != 0 {
+		t.Errorf("a disabled task was reported: %q", said)
+	}
+}
+
+// The engines report the lag without the endpoints, which are on
+// sync_task_info alone, and the message used to leave both blank.
+func TestALagAlertNamesTheTwoSides(t *testing.T) {
+	labels := metrics.Labels{"task": "lag-named", "engine": "mysql"}
+	metrics.SetLag(labels, defaultLagAlertSeconds+1)
+	metrics.SetTaskInfo(labels, "tokyo:3306/shop", "osaka:3306/shop")
+	t.Cleanup(func() { metrics.Default.Forget(labels) })
+	n := &recordingNotifier{configured: true}
+
+	checkLag(context.Background(), n, quiet(), map[string]time.Time{}, time.Now())
+
+	said := strings.Join(n.messages, "\n")
+	if !strings.Contains(said, "Source: tokyo:3306/shop") || !strings.Contains(said, "Target: osaka:3306/shop") {
+		t.Errorf("said %q, want both sides named", said)
 	}
 }

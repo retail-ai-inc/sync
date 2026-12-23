@@ -96,10 +96,40 @@ WHERE table_schema = ? AND table_name = ?`, database, mapped.SourceTable).Scan(&
 			if err := copyableKey(table); err != nil {
 				return nil, err
 			}
+			if err := refuseCascades(ctx, source, table, mapped.AdvancedSettings.IgnoreDeleteOps); err != nil {
+				return nil, err
+			}
 			tables = append(tables, sourceTable{table: table, shape: shape, target: targetOf(mapped)})
 		}
 	}
 	return tables, nil
+}
+
+// refuseCascades stops a task whose table is changed by its foreign keys. InnoDB
+// carries a cascade out without writing it to the binlog, so the documents would
+// go on showing what the rows were before.
+func refuseCascades(ctx context.Context, source *sql.DB, table *schema.Table, keepsDeleted bool) error {
+	rows, err := source.QueryContext(ctx, `
+SELECT constraint_name, update_rule, delete_rule FROM information_schema.referential_constraints
+WHERE constraint_schema = ? AND table_name = ?`, table.Schema, table.Name)
+	if err != nil {
+		return fmt.Errorf("list the foreign keys of %s: %w", table, err)
+	}
+	defer rows.Close()
+	changes := func(rule string) bool { return rule == "CASCADE" || rule == "SET NULL" || rule == "SET DEFAULT" }
+	for rows.Next() {
+		var name, onUpdate, onDelete string
+		if err := rows.Scan(&name, &onUpdate, &onDelete); err != nil {
+			return fmt.Errorf("list the foreign keys of %s: %w", table, err)
+		}
+		if changes(onUpdate) || (changes(onDelete) && !(onDelete == "CASCADE" && keepsDeleted)) {
+			return domain.Unrecoverable("the foreign key %s of %s changes its rows when the parent "+
+				"changes (ON UPDATE %s, ON DELETE %s). MySQL does not write those changes to the "+
+				"binlog, so they would never reach the documents. Make it RESTRICT and change the "+
+				"rows from the application", name, table, onUpdate, onDelete)
+		}
+	}
+	return rows.Err()
 }
 
 // checkCollections refuses a target whose collections are not ready.

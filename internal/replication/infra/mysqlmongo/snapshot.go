@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -48,7 +50,14 @@ type Snapshotter struct {
 	Logger   logrus.FieldLogger
 	Labels   metrics.Labels
 
+	// Fence reports whether this process may still write; see run.go.
+	Fence func(ctx context.Context) error
+
 	state copyState
+	// copiedAt is when the first copy ended, by the source's clock.
+	copiedAt atomic.Int64
+	// overwriting says the last batch met documents that were already there.
+	overwriting bool
 	// copying is read from the stream's goroutine.
 	copying atomic.Bool
 }
@@ -63,6 +72,10 @@ type sourceTable struct {
 // copyKey is where the copy's progress is stored, beside the task's position.
 const copyKey = "copy"
 
+// copiedKey is where the end of the first copy is stored. It outlives the
+// progress: changes made during the copy are still in the stream after it.
+const copiedKey = "copied"
+
 const defaultCopyBatch = 1000
 
 // copyState is what an interrupted copy resumes from.
@@ -74,9 +87,10 @@ type copyState struct {
 
 type tableProgress struct {
 	Done bool `json:"done,omitempty"`
-	// Finished names the partitions copied to their end.
+	// Finished lists the partitions copied to their end, each with what defined it;
+	// see partition.id.
 	Finished []string `json:"finished,omitempty"`
-	// Partition is the one being copied, and After the primary key of the last row
+	// Partition is the id of the one being copied, and After the primary key of the last row
 	// written from it.
 	Partition string   `json:"partition,omitempty"`
 	After     []string `json:"after,omitempty"`
@@ -108,7 +122,7 @@ func (s *Snapshotter) Pin(ctx context.Context) (domain.Position, error) {
 		return domain.Position{Payload: s.state.Position}, nil
 	}
 
-	pinned, err := mysql.PinPosition(ctx, s.Source, s.Config)
+	pinned, err := mysql.PinPosition(ctx, s.Source, s.Config, tableNames(s.Tables))
 	if err != nil {
 		return domain.Position{}, err
 	}
@@ -117,6 +131,14 @@ func (s *Snapshotter) Pin(ctx context.Context) (domain.Position, error) {
 		return domain.Position{}, err
 	}
 	return pinned, nil
+}
+
+func tableNames(tables []sourceTable) []string {
+	names := make([]string, len(tables))
+	for i, t := range tables {
+		names[i] = t.table.Name
+	}
+	return names
 }
 
 func (s *Snapshotter) Copy(ctx context.Context) error {
@@ -146,8 +168,40 @@ func (s *Snapshotter) Copy(ctx context.Context) error {
 		metrics.SnapshotProgress(s.Labels, 0, len(s.Tables)-i-1, time.Since(started).Seconds())
 		s.Logger.Infof("%s Copied %d rows of %s into %s", logTag, copied, table.shape.name, table.target)
 	}
+	var now int64
+	if err := s.Source.QueryRowContext(ctx, "SELECT UNIX_TIMESTAMP()").Scan(&now); err != nil {
+		return fmt.Errorf("read the source's clock: %w", err)
+	}
+	if err := s.Progress.Save(ctx, copiedKey, strconv.FormatInt(now, 10)); err != nil {
+		return fmt.Errorf("record the end of the copy: %w", err)
+	}
+	s.copiedAt.Store(now)
 	s.copying.Store(false)
 	return nil
+}
+
+// loadCopied reads when an earlier run finished the first copy.
+func (s *Snapshotter) loadCopied(ctx context.Context) error {
+	stored, err := s.Progress.Load(ctx, copiedKey)
+	if err != nil {
+		return fmt.Errorf("read when the first copy ended: %w", err)
+	}
+	if stored == "" {
+		return nil
+	}
+	at, err := strconv.ParseInt(stored, 10, 64)
+	if err != nil {
+		return domain.Unrecoverable("the stored end of the first copy reads %q", stored)
+	}
+	s.copiedAt.Store(at)
+	return nil
+}
+
+// Missed reports whether a row deleted then may have gone before the copy
+// reached it. A statement is stamped with the moment it began, so one that began
+// after the copy ended took nothing from it.
+func (s *Snapshotter) Missed(at uint32) bool {
+	return s.Copying() || int64(at) <= s.copiedAt.Load()
 }
 
 // Copying reports whether the first copy is still going on.
@@ -156,22 +210,31 @@ func (s *Snapshotter) Copying() bool { return s.copying.Load() }
 func (s *Snapshotter) copyTable(ctx context.Context, table sourceTable, progress *tableProgress,
 	report func(rows int)) (int, error) {
 
-	partitions, err := partitionsOf(ctx, s.Source, table.table)
-	if err != nil {
-		return 0, err
-	}
 	batch := pipeline.CopyBatch(defaultCopyBatch)
 	copied := 0
 
-	for _, partition := range partitions {
-		if slices.Contains(progress.Finished, partition) {
-			continue
+	for {
+		// Listed again before each one. Reorganizing partitions moves rows between
+		// them without a word of it in the binlog, and rows moved from one still to
+		// be copied into one already done would be in neither the copy nor the
+		// stream. The definition of the one that received them has changed, though,
+		// so it is no longer among the finished ones.
+		partitions, err := partitionsOf(ctx, s.Source, table.table)
+		if err != nil {
+			return copied, err
 		}
-		if progress.Partition != partition {
-			progress.Partition, progress.After = partition, nil
+		next := slices.IndexFunc(partitions, func(p partition) bool {
+			return !slices.Contains(progress.Finished, p.id)
+		})
+		if next < 0 {
+			return copied, nil
+		}
+		part := partitions[next]
+		if progress.Partition != part.id {
+			progress.Partition, progress.After = part.id, nil
 		}
 		for {
-			rows, err := readBatch(ctx, s.Source, table.table, partition, progress.After, batch)
+			rows, err := readBatch(ctx, s.Source, table.table, part.name, progress.After, batch)
 			if err != nil {
 				return copied, err
 			}
@@ -193,20 +256,27 @@ func (s *Snapshotter) copyTable(ctx context.Context, table sourceTable, progress
 			}
 		}
 		// Saved with the next batch: losing it costs reading one empty tail again.
-		progress.Finished = append(progress.Finished, partition)
+		progress.Finished = append(progress.Finished, part.id)
 		progress.Partition, progress.After = "", nil
 	}
-	return copied, nil
 }
 
 // write puts one batch on the target.
 //
-// As plain inserts first, which a server takes several times faster than as
-// many upserts and which is all a first copy into an empty collection needs. A
-// batch that meets a document already there — one repeated after an
-// interruption — is written again as upserts. The unique index the preflight
-// insists on is what makes the difference visible.
+// As plain inserts while the documents are new, which a server takes several
+// times faster than as many upserts and which is all a first copy into an empty
+// collection needs. A batch that meets a document already there is written as
+// upserts, and so are the ones after it until one turns out to be all new: a
+// batch repeated after an interruption is a single one, but a table copied
+// again over its archive is there from end to end, and trying inserts first
+// would have every row refused before it was written. The unique index the
+// preflight insists on is what makes the difference visible.
 func (s *Snapshotter) write(ctx context.Context, table sourceTable, rows [][]interface{}) error {
+	// A process that was suspended while another took its place would otherwise
+	// come back and write the rows it read before that over newer ones.
+	if err := s.fence(ctx); err != nil {
+		return err
+	}
 	ns := domain.Namespace{DB: table.table.Schema, Object: table.table.Name}
 	documents := make([]interface{}, 0, len(rows))
 	upserts := make([]mongo.WriteModel, 0, len(rows))
@@ -220,11 +290,17 @@ func (s *Snapshotter) write(ctx context.Context, table sourceTable, rows [][]int
 		upserts = append(upserts, model)
 	}
 
-	collection := s.Target.Collection(table.target,
-		options.Collection().SetWriteConcern(writeconcern.Majority()))
-	_, err := collection.InsertMany(ctx, documents, options.InsertMany().SetOrdered(false))
-	if mongo.IsDuplicateKeyError(err) {
-		_, err = collection.BulkWrite(ctx, upserts, options.BulkWrite().SetOrdered(false))
+	var err error
+	if !s.overwriting {
+		collection := s.Target.Collection(table.target,
+			options.Collection().SetWriteConcern(writeconcern.Majority()))
+		_, err = collection.InsertMany(ctx, documents, options.InsertMany().SetOrdered(false))
+		s.overwriting = mongo.IsDuplicateKeyError(err)
+	}
+	if s.overwriting {
+		var created int64
+		created, err = s.overwrite(ctx, table.target, upserts)
+		s.overwriting = err != nil || created < int64(len(rows))
 	}
 	if err != nil {
 		if refusedForGood(err) {
@@ -234,6 +310,44 @@ func (s *Snapshotter) write(ctx context.Context, table sourceTable, rows [][]int
 		return fmt.Errorf("copy rows into %s: %w", table.target, err)
 	}
 	return nil
+}
+
+// overwriteRows bounds one transaction, whatever size of batch is configured.
+const overwriteRows = 1000
+
+// overwrite replaces documents by their key, creating those that are missing,
+// and reports how many it created.
+//
+// In transactions, for speed and not for atomicity: a transaction is logged and
+// acknowledged once, and separate upserts once each.
+func (s *Snapshotter) overwrite(ctx context.Context, target string, upserts []mongo.WriteModel) (int64, error) {
+	session, err := s.Target.Client().StartSession()
+	if err != nil {
+		return 0, fmt.Errorf("start a session: %w", err)
+	}
+	defer session.EndSession(ctx)
+
+	var created int64
+	for chunk := range slices.Chunk(upserts, overwriteRows) {
+		result, err := session.WithTransaction(ctx, func(sc context.Context) (interface{}, error) {
+			if err := s.fence(sc); err != nil {
+				return nil, err
+			}
+			return s.Target.Collection(target).BulkWrite(sc, chunk, options.BulkWrite().SetOrdered(false))
+		}, options.Transaction().SetWriteConcern(writeconcern.Majority()))
+		if err != nil {
+			return created, err
+		}
+		created += result.(*mongo.BulkWriteResult).UpsertedCount
+	}
+	return created, nil
+}
+
+func (s *Snapshotter) fence(ctx context.Context) error {
+	if s.Fence == nil {
+		return nil
+	}
+	return s.Fence(ctx)
 }
 
 // refusedForGood reports whether the collection itself turned the documents
@@ -256,11 +370,17 @@ func (s *Snapshotter) save(ctx context.Context) error {
 	return nil
 }
 
-// partitionsOf lists a table's partitions in order, or one empty name for a
+// partition is one part of a table. Its id carries its definition beside its
+// name, so that one redefined under the same name is another.
+type partition struct{ name, id string }
+
+// partitionsOf lists a table's partitions in order, or one without a name for a
 // table that has none.
-func partitionsOf(ctx context.Context, db *sql.DB, table *schema.Table) ([]string, error) {
+func partitionsOf(ctx context.Context, db *sql.DB, table *schema.Table) ([]partition, error) {
 	rows, err := db.QueryContext(ctx, `
-SELECT partition_name, MIN(partition_ordinal_position) AS position
+SELECT partition_name, MIN(partition_ordinal_position) AS position,
+  CONCAT_WS('/', MIN(partition_method), MIN(partition_expression), MIN(partition_description),
+    MIN(subpartition_method), MIN(subpartition_expression), COUNT(*))
 FROM information_schema.partitions
 WHERE table_schema = ? AND table_name = ? AND partition_name IS NOT NULL
 GROUP BY partition_name
@@ -270,22 +390,33 @@ ORDER BY position`, table.Schema, table.Name)
 	}
 	defer rows.Close()
 
-	var names []string
+	var found []partition
+	var definitions []string
 	for rows.Next() {
-		var name string
+		var name, definition string
 		var position int64
-		if err := rows.Scan(&name, &position); err != nil {
+		if err := rows.Scan(&name, &position, &definition); err != nil {
 			return nil, fmt.Errorf("list the partitions of %s: %w", table, err)
 		}
-		names = append(names, name)
+		found = append(found, partition{name: name})
+		definitions = append(definitions, definition)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("list the partitions of %s: %w", table, err)
 	}
-	if len(names) == 0 {
-		names = []string{""}
+	for i, definition := range definitions {
+		if strings.Contains(definition, "HASH/") || strings.Contains(definition, "KEY/") {
+			// Rows are spread by the number of partitions, so another one moves them all.
+			definition += fmt.Sprintf("/%d", len(found))
+		}
+		sum := fnv.New64a()
+		_, _ = sum.Write([]byte(definition))
+		found[i].id = fmt.Sprintf("%s#%x", found[i].name, sum.Sum64())
 	}
-	return names, nil
+	if len(found) == 0 {
+		found = []partition{{id: "#"}}
+	}
+	return found, nil
 }
 
 // readBatch reads the rows after a primary key, in its order.

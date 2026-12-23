@@ -3,6 +3,7 @@ package mysql
 import (
 	"context"
 	"crypto/tls"
+	"database/sql"
 	"errors"
 	"fmt"
 	"strings"
@@ -46,6 +47,19 @@ type Reader struct {
 	// OnRetained is told of every statement that removed rows from the source and
 	// was passed over so the target keeps them. Only used with Render.
 	OnRetained func(statement string)
+	// Source is asked for the shape of a table. Only used with Render.
+	Source *sql.DB
+
+	// shapes are the tables as they were where the stream has got to, and
+	// shapesText the same as it is stored with a position.
+	shapes     map[string]*tracked
+	shapesText string
+	// closing is the position of the last statement seen after the open
+	// transaction's rows. Only used with Render; see endWithoutXID.
+	closing *closingAt
+	// statements counts the statements seen since the transaction opened. The
+	// first is its BEGIN.
+	statements int
 
 	canal *canal.Canal
 	conv  *MyEventHandler
@@ -107,10 +121,9 @@ const heartbeatEvery = 10 * time.Second
 // Open starts the binlog stream at a position, or at the current end when there
 // is none.
 //
-// The context is not used: canal takes none, and the stream is stopped by
-// Close. A context here that looked as though it controlled the stream is what
-// this signature used to imply.
-func (r *Reader) Open(_ context.Context, from domain.Position) error {
+// The context covers opening only: canal takes none, and the stream is stopped
+// by Close.
+func (r *Reader) Open(ctx context.Context, from domain.Position) error {
 	cfg, err := r.canalConfig()
 	if err != nil {
 		return err
@@ -143,6 +156,10 @@ func (r *Reader) Open(_ context.Context, from domain.Position) error {
 	// A starting stream begins outside any transaction, whatever the last one was
 	// doing.
 	r.inTransaction, r.ddlSharesTransaction = false, false
+	r.closing, r.statements = nil, 0
+	if err := r.loadShapes(ctx, stored.Shapes); err != nil {
+		return err
+	}
 
 	metrics.SetConnected(r.Labels, true)
 	// Only when the task lists its tables; see the MongoDB reader's copy of this.
@@ -409,25 +426,76 @@ func (r *Reader) renderRows(e *canal.RowsEvent) error {
 		// a mapped one's arrives here too.
 		return nil
 	}
-	if err := sameWidth(e, e.Table, e.Table.Schema, e.Table.Name); err != nil {
+	e, at, err := r.underItsShape(e)
+	if err != nil {
 		return err
+	}
+	whole := true
+	for _, row := range e.Rows {
+		if at == nil {
+			break
+		}
+		name := at.missing(row)
+		if name == "" {
+			continue
+		}
+		whole = false
+		if e.Action != canal.DeleteAction {
+			return domain.Unrecoverable("a %s of %s arrived without a value for %s, which cannot be "+
+				"NULL. The session that made it logged only part of the row (binlog_row_image other "+
+				"than FULL), and the rest would be written as NULL over what is there. The row is "+
+				"only whole on the source: delete this task and create it again to copy the table "+
+				"over", e.Action, e.Table, name)
+		}
 	}
 	if e.Header != nil && e.Header.Timestamp > 0 {
 		at := time.Unix(int64(e.Header.Timestamp), 0)
 		metrics.SetReadLag(r.Labels, time.Since(at).Seconds())
 	}
-	events, err := r.Render(e)
+	events, err := r.Render(e, whole)
 	if err != nil {
 		return err
 	}
 	r.tx = append(r.tx, events...)
+	r.closing = nil
 	return nil
+}
+
+// closingAt is where a statement that may have closed a transaction stands.
+type closingAt struct {
+	pos    mysql.Position
+	set    mysql.GTIDSet
+	header *replication.EventHeader
+}
+
+// endWithoutXID deals with rows still waiting when the next transaction begins.
+//
+// A table without transactions ends its changes with a COMMIT, which canal
+// reports as a position like any other statement: a SAVEPOINT in the middle of
+// a transaction looks the same. Taking the first of them for the end recorded
+// half a transaction as a whole one, so the rows wait until it is plain that no
+// more are coming. An XA transaction ends its rows with neither. Its outcome
+// comes later, by itself, and canal does not pass it on.
+func (r *Reader) endWithoutXID() error {
+	if r.Render == nil || len(r.tx) == 0 {
+		return nil
+	}
+	if r.closing == nil {
+		return domain.Unrecoverable("rows of %s were changed in an XA transaction. Its rows are "+
+			"in the binlog before it is decided whether they are kept, and the decision cannot be "+
+			"read from here, so writing them could store what was rolled back. Make these changes "+
+			"in ordinary transactions, then delete this task and create it again to copy the table "+
+			"over", r.tx[0].NS)
+	}
+	at := r.closing
+	r.closing = nil
+	return r.handOver(at.pos, at.set, at.header)
 }
 
 // OnXID marks the end of a source transaction, the only place a batch may be
 // cut. The whole transaction is handed over here.
 func (r *Reader) OnXID(header *replication.EventHeader, pos mysql.Position) error {
-	r.inTransaction = false
+	r.inTransaction, r.closing = false, nil
 	return r.handOver(pos, nil, header)
 }
 
@@ -435,6 +503,10 @@ func (r *Reader) OnXID(header *replication.EventHeader, pos mysql.Position) erro
 // everything until the matching XID belongs to one transaction and is no place
 // to record a position.
 func (r *Reader) OnGTID(_ *replication.EventHeader, e mysql.BinlogGTIDEvent) error {
+	if err := r.endWithoutXID(); err != nil {
+		return err
+	}
+	r.statements = 0
 	r.inTransaction = true
 	// MySQL gives every DDL canal can parse a transaction of its own.
 	mariadb, ok := e.(*replication.MariadbGTIDEvent)
@@ -459,8 +531,11 @@ func (r *Reader) OnDDL(header *replication.EventHeader, pos mysql.Position, e *r
 	if header != nil && header.Timestamp > 0 {
 		ddlAt = time.Unix(int64(header.Timestamp), 0)
 	}
-	if err := r.checkReordering(string(e.Schema), string(e.Query), ddlAt); err != nil {
-		return err
+	if r.Render == nil {
+		// With Render the shape follows the stream, so nothing was read by another.
+		if err := r.checkReordering(string(e.Schema), string(e.Query), ddlAt); err != nil {
+			return err
+		}
 	}
 
 	decisions, err := r.conv.planDDL(string(e.Schema), string(e.Query))
@@ -534,6 +609,9 @@ func (r *Reader) OnDDL(header *replication.EventHeader, pos mysql.Position, e *r
 				SourceTime: at,
 			})
 		}
+	}
+	if err := r.followDDL(string(e.Schema), string(e.Query)); err != nil {
+		return err
 	}
 	return r.handOver(pos, set, header)
 }
@@ -632,6 +710,22 @@ func (r *Reader) OnPosSynced(header *replication.EventHeader, pos mysql.Position
 		return nil
 	default:
 	}
+	if r.Render != nil && r.inTransaction && header != nil && header.EventType == replication.QUERY_EVENT {
+		if r.statements++; r.statements > 1 {
+			if err := r.refuseLoggedStatement(pos, header); err != nil {
+				return err
+			}
+		}
+	}
+	if len(r.tx) > 0 && r.Render != nil {
+		if header != nil && header.EventType == replication.QUERY_EVENT {
+			r.closing = &closingAt{pos: pos, set: set, header: header}
+			return nil
+		}
+		// A new log file: no transaction reaches from one into the next.
+		r.inTransaction = false
+		return r.endWithoutXID()
+	}
 	if len(r.tx) > 0 {
 		r.inTransaction = false
 		return r.handOver(pos, set, header)
@@ -717,7 +811,7 @@ func (r *Reader) handOver(pos mysql.Position, set mysql.GTIDSet, header *replica
 }
 
 func (r *Reader) encode(pos mysql.Position, set mysql.GTIDSet) (string, error) {
-	cp := binlogCheckpoint{Name: pos.Name, Pos: pos.Pos, Source: r.source}
+	cp := binlogCheckpoint{Name: pos.Name, Pos: pos.Pos, Source: r.source, Shapes: r.shapesText}
 	if set != nil {
 		if text := set.String(); text != "" {
 			r.lastGTID = text

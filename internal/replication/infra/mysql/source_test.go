@@ -9,6 +9,7 @@ import (
 
 	"github.com/go-mysql-org/go-mysql/canal"
 	"github.com/go-mysql-org/go-mysql/mysql"
+	"github.com/go-mysql-org/go-mysql/replication"
 
 	"github.com/retail-ai-inc/sync/internal/platform/config"
 	"github.com/retail-ai-inc/sync/internal/replication/domain"
@@ -27,7 +28,7 @@ func documentReader(render RowRenderer) *Reader {
 }
 
 func oneChange(key string) RowRenderer {
-	return func(*canal.RowsEvent) ([]*domain.Event, error) {
+	return func(*canal.RowsEvent, bool) ([]*domain.Event, error) {
 		return []*domain.Event{{Op: domain.OpInsert, Key: key}}, nil
 	}
 }
@@ -44,7 +45,7 @@ func TestARenderedChangeKeepsTheKeyItsRendererGaveIt(t *testing.T) {
 }
 
 func TestARowThatDoesNotFitItsTableNeverReachesTheRenderer(t *testing.T) {
-	r := documentReader(func(*canal.RowsEvent) ([]*domain.Event, error) {
+	r := documentReader(func(*canal.RowsEvent, bool) ([]*domain.Event, error) {
 		t.Error("the row was rendered")
 		return nil, nil
 	})
@@ -63,6 +64,9 @@ func TestOnlyRowsLeavingWithTheirPartitionAreKeptQuietly(t *testing.T) {
 		{"ALTER TABLE orders DROP PARTITION p01_01, p01_02", ddlPass, kindRowsRetained},
 		{"ALTER TABLE orders ADD COLUMN memo VARCHAR(10)", ddlPass, kindNoTargetSchema},
 		{"CREATE INDEX i ON orders (customer)", ddlPass, kindNoTargetSchema},
+		{"ALTER TABLE orders CHANGE customer customer VARCHAR(90)", ddlPass, kindNoTargetSchema},
+		{"ALTER TABLE orders CHANGE customer client VARCHAR(90)", ddlBlock, ""},
+		{"ALTER TABLE orders RENAME COLUMN customer TO client", ddlBlock, ""},
 		{"TRUNCATE TABLE orders", ddlBlock, ""},
 		{"DROP TABLE orders", ddlBlock, ""},
 		{"ALTER TABLE orders DROP COLUMN email", ddlBlock, ""},
@@ -122,7 +126,7 @@ func TestAPositionForABatchedCopyNeedsGTIDs(t *testing.T) {
 	cfg := config.SyncConfig{Type: "mysql", SourceConnection: "u:secret@tcp(h:3306)/shop"}
 
 	const set = "3e11fa47-71ca-11e1-9e33-c80aa9429562:1-5"
-	pos, err := PinPosition(context.Background(), serverAt(set).open(t), cfg)
+	pos, err := PinPosition(context.Background(), serverAt(set).open(t), cfg, nil)
 	if err != nil {
 		t.Fatalf("PinPosition: %v", err)
 	}
@@ -133,7 +137,7 @@ func TestAPositionForABatchedCopyNeedsGTIDs(t *testing.T) {
 		t.Errorf("position = %s, holds the password", pos.Payload)
 	}
 
-	if _, err := PinPosition(context.Background(), serverAt("").open(t), cfg); !errors.Is(err, domain.ErrUnrecoverable) {
+	if _, err := PinPosition(context.Background(), serverAt("").open(t), cfg, nil); !errors.Is(err, domain.ErrUnrecoverable) {
 		t.Errorf("err = %v, want a source without GTIDs refused", err)
 	}
 }
@@ -152,5 +156,74 @@ func TestAPositionReportedWhileClosingLeavesTheOpenTransactionAlone(t *testing.T
 	}
 	if len(r.tx) != 1 || len(r.out) != 0 {
 		t.Errorf("%d changes pending and %d handed over, want the one left pending", len(r.tx), len(r.out))
+	}
+}
+
+func began(t *testing.T, r *Reader) {
+	t.Helper()
+	if err := r.OnGTID(nil, &replication.GTIDEvent{}); err != nil {
+		t.Fatalf("OnGTID: %v", err)
+	}
+}
+
+func changed(t *testing.T, r *Reader) {
+	t.Helper()
+	if err := r.OnRow(insertEvent("1", "a", "b")); err != nil {
+		t.Fatalf("OnRow: %v", err)
+	}
+}
+
+func reported(t *testing.T, r *Reader, kind replication.EventType, at uint32) {
+	t.Helper()
+	header := &replication.EventHeader{EventType: kind}
+	if err := r.OnPosSynced(header, mysql.Position{Name: "b.1", Pos: at}, nil, false); err != nil {
+		t.Fatalf("OnPosSynced: %v", err)
+	}
+}
+
+// A SAVEPOINT is reported just as a COMMIT is. Taken for one, it recorded the
+// transaction as read when half its rows had been.
+func TestASavepointDoesNotEndATransaction(t *testing.T) {
+	r := documentReader(oneChange("k"))
+	began(t, r)
+	changed(t, r)
+	reported(t, r, replication.QUERY_EVENT, 100)
+	if len(r.out) != 0 {
+		t.Fatal("the rows before the savepoint were handed over by themselves")
+	}
+	changed(t, r)
+	if err := r.OnXID(nil, mysql.Position{Name: "b.1", Pos: 200}); err != nil {
+		t.Fatalf("OnXID: %v", err)
+	}
+	first, last := <-r.out, <-r.out
+	if first.EndsTransaction || !last.EndsTransaction {
+		t.Errorf("the transaction ends at %v and %v, want at its last row alone",
+			first.EndsTransaction, last.EndsTransaction)
+	}
+}
+
+func TestATableWithoutTransactionsIsHandedOverWhenTheNextChangeBegins(t *testing.T) {
+	r := documentReader(oneChange("k"))
+	began(t, r)
+	changed(t, r)
+	reported(t, r, replication.QUERY_EVENT, 100)
+	began(t, r)
+	if len(r.out) != 1 {
+		t.Fatalf("%d events, want the one row", len(r.out))
+	}
+	if event := <-r.out; !event.EndsTransaction || !strings.Contains(event.Pos.Payload, "100") {
+		t.Errorf("event = %+v, want it to end at the statement that closed it", event)
+	}
+}
+
+func TestRowsOfAnXATransactionStopTheTask(t *testing.T) {
+	r := documentReader(oneChange("k"))
+	began(t, r)
+	changed(t, r)
+	if err := r.OnGTID(nil, &replication.GTIDEvent{}); !errors.Is(err, domain.ErrUnrecoverable) {
+		t.Errorf("err = %v, want the task stopped", err)
+	}
+	if len(r.out) != 0 {
+		t.Error("rows that may have been rolled back were handed over")
 	}
 }

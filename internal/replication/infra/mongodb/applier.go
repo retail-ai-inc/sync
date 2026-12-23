@@ -52,6 +52,11 @@ type Applier struct {
 	// without asking. Turning it off is the trade AWS DMS calls BatchApplyEnabled.
 	NoTransaction bool
 
+	// Fence, when set, is asked first thing inside every transaction whether this
+	// process may still write, and what it reads there is of the same moment as
+	// the writes. Nil asks nothing.
+	Fence func(ctx context.Context) error
+
 	// bulk remembers whether the target has the cross-collection bulkWrite
 	// command, so a target without it is discovered once rather than per batch.
 	bulk clientBulkSupport
@@ -114,6 +119,11 @@ func (a *Applier) Apply(ctx context.Context, runs [][]*domain.Event, pos domain.
 	// ordinary context.
 	_, err = session.WithTransaction(ctx, func(sc context.Context) (interface{}, error) {
 		bodyStarted := time.Now()
+		if a.Fence != nil {
+			if err := a.Fence(sc); err != nil {
+				return nil, err
+			}
+		}
 		// sc carries the target's session; ctx does not. Reads of the SOURCE must
 		// use ctx: the driver refuses a session on the client that did not start
 		// it, and the whole-document fallback reads the source.

@@ -107,18 +107,35 @@ func (s *Syncer) Start(ctx context.Context) error {
 	}
 
 	store := &checkpoint.MongoStore{Database: target, TaskID: s.cfg.ID}
+	// Before the position is read: from here on nobody else moves it.
+	ctx, run, err := takeOver(ctx, store)
+	if err != nil {
+		return err
+	}
+	defer run.end(nil)
+	position, err := store.Load(ctx, "")
+	if err != nil {
+		return fmt.Errorf("read the stored position: %w", err)
+	}
+	if err := mysql.CheckContinues(ctx, source, position); err != nil {
+		return err
+	}
+	go run.watchSource(ctx, source, s.logger)
 	if err := forgetFinishedCopy(ctx, store); err != nil {
 		return err
 	}
 
 	snapshotter := &Snapshotter{
 		Config: asSource, Source: source, Target: target, Tables: tables,
-		Progress: store, Logger: s.logger, Labels: labels,
+		Progress: store, Logger: s.logger, Labels: labels, Fence: run.mine,
 	}
-	rows := &renderer{Mappings: s.cfg.Mappings, Logger: s.logger}
+	if err := snapshotter.loadCopied(ctx); err != nil {
+		return err
+	}
+	rows := &renderer{Mappings: s.cfg.Mappings, Logger: s.logger, CopyMissed: snapshotter.Missed}
 	reader := &mysql.Reader{
 		Config: asSource, Logger: s.logger, Labels: labels,
-		Render: rows.render,
+		Render: rows.render, Source: source,
 		AllowDDL: func(statement string) (bool, error) {
 			return ddlack.Consume(ctx, s.cfg.ID, statement)
 		},
@@ -136,14 +153,15 @@ func (s *Syncer) Start(ctx context.Context) error {
 		Reader: reader,
 		// Always in a transaction. The setting that turns it off trades the
 		// position's guarantee for speed, which is no trade for an archive to make.
-		Applier: &mongodb.Applier{
+		Applier: &splitter{Next: &mongodb.Applier{
 			Client:         client,
 			TargetDatabase: targetDB,
 			Mappings:       s.cfg.Mappings,
 			Checkpoints:    store,
 			Logger:         s.logger,
 			Labels:         labels,
-		},
+			Fence:          run.mine,
+		}},
 		Snapshotter: snapshotter,
 		Checkpoints: store,
 		Opts: pipeline.Options{
@@ -156,7 +174,7 @@ func (s *Syncer) Start(ctx context.Context) error {
 	}
 
 	s.logger.Infof("%s Starting synchronization...", logTag)
-	return runner.Run(ctx)
+	return run.why(runner.Run(ctx))
 }
 
 // forgetFinishedCopy drops the first copy's progress once the task has a

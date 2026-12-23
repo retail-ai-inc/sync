@@ -19,6 +19,9 @@ import (
 type renderer struct {
 	Mappings []config.DatabaseMapping
 	Logger   logrus.FieldLogger
+	// CopyMissed reports whether a row deleted at a moment of the source's clock
+	// may have gone before the first copy reached it.
+	CopyMissed func(at uint32) bool
 
 	shapes map[string]shapeAt
 	// warned names the tables whose dropped deletes have been reported, so it is
@@ -33,7 +36,7 @@ type shapeAt struct {
 	shape *shape
 }
 
-func (r *renderer) render(e *canal.RowsEvent) ([]*domain.Event, error) {
+func (r *renderer) render(e *canal.RowsEvent, whole bool) ([]*domain.Event, error) {
 	mapped, ok := tableFor(r.Mappings, e.Table.Name)
 	if !ok {
 		return nil, nil
@@ -74,7 +77,25 @@ func (r *renderer) render(e *canal.RowsEvent) ([]*domain.Event, error) {
 	case canal.DeleteAction:
 		if mapped.AdvancedSettings.IgnoreDeleteOps {
 			r.warnAboutDroppedDeletes(ns)
-			return nil, nil
+			if r.CopyMissed == nil || e.Header == nil || !r.CopyMissed(e.Header.Timestamp) {
+				return nil, nil
+			}
+			// The archive keeps this row, and the copy may never have seen it. What the
+			// source deleted is in the event, so it is written from there.
+			if !whole {
+				return nil, domain.Unrecoverable("rows of %s were deleted before the first copy "+
+					"had reached them, and the session that did it logged only their keys "+
+					"(binlog_row_image other than FULL), so the rest of them is lost", ns)
+			}
+			events := make([]*domain.Event, 0, len(e.Rows))
+			for _, row := range e.Rows {
+				event, err := shape.replace(ns, domain.OpInsert, row)
+				if err != nil {
+					return nil, err
+				}
+				events = append(events, event)
+			}
+			return events, nil
 		}
 		events := make([]*domain.Event, 0, len(e.Rows))
 		for _, row := range e.Rows {

@@ -36,7 +36,7 @@ func line(id uint64, date string) []interface{} {
 func renderRows(t *testing.T, r *renderer, action string, rows ...[]interface{}) []*domain.Event {
 	t.Helper()
 
-	events, err := r.render(&canal.RowsEvent{Table: ledgerLines(), Action: action, Rows: rows})
+	events, err := r.render(&canal.RowsEvent{Table: ledgerLines(), Action: action, Rows: rows}, true)
 	if err != nil {
 		t.Fatalf("render: %v", err)
 	}
@@ -103,7 +103,7 @@ func TestATableWhoseNameOnlyStartsTheSameIsNotReplicated(t *testing.T) {
 	table := ledgerLines()
 	table.Name = "LedgerLinesArchive"
 	events, err := rendererTo(&bytes.Buffer{}, false).render(&canal.RowsEvent{
-		Table: table, Action: canal.InsertAction, Rows: [][]interface{}{line(1, "2026-01-01")}})
+		Table: table, Action: canal.InsertAction, Rows: [][]interface{}{line(1, "2026-01-01")}}, true)
 	if err != nil || len(events) != 0 {
 		t.Errorf("events = %v, err = %v, want nothing", events, err)
 	}
@@ -111,7 +111,7 @@ func TestATableWhoseNameOnlyStartsTheSameIsNotReplicated(t *testing.T) {
 
 func TestAnUpdateWithoutWholePairsStopsTheTask(t *testing.T) {
 	_, err := rendererTo(&bytes.Buffer{}, false).render(&canal.RowsEvent{
-		Table: ledgerLines(), Action: canal.UpdateAction, Rows: [][]interface{}{line(1, "2026-01-01")}})
+		Table: ledgerLines(), Action: canal.UpdateAction, Rows: [][]interface{}{line(1, "2026-01-01")}}, true)
 	if !errors.Is(err, domain.ErrUnrecoverable) {
 		t.Errorf("err = %v, want the task stopped", err)
 	}
@@ -126,7 +126,7 @@ func TestANewDescriptionOfATableReplacesTheOldShape(t *testing.T) {
 	wider := ledgerLines()
 	wider.AddColumn("Memo", "varchar(10)", "utf8mb4_bin", "")
 	events, err := r.render(&canal.RowsEvent{Table: wider, Action: canal.InsertAction,
-		Rows: [][]interface{}{append(line(2, "2026-01-01"), "hello")}})
+		Rows: [][]interface{}{append(line(2, "2026-01-01"), "hello")}}, true)
 	if err != nil {
 		t.Fatalf("render: %v", err)
 	}

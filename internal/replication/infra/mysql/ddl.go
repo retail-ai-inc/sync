@@ -167,10 +167,32 @@ func planWithoutSchema(stmt ast.StmtNode) ddlDecision {
 	if destructive, why := isDestructive(stmt); destructive {
 		return ddlDecision{action: ddlBlock, reason: why}
 	}
+	if renamesColumn(stmt) {
+		return ddlDecision{action: ddlBlock, reason: "renames a column, and the documents already " +
+			"written keep the old name until each is renamed on the target"}
+	}
 	return ddlDecision{action: ddlPass, kind: kindNoTargetSchema,
 		reason: "changes the table's shape, and the target has none. Documents take " +
 			"the new shape when their row next changes; the ones already written are " +
 			"left as they are"}
+}
+
+func renamesColumn(stmt ast.StmtNode) bool {
+	alter, ok := stmt.(*ast.AlterTableStmt)
+	if !ok {
+		return false
+	}
+	for _, spec := range alter.Specs {
+		switch spec.Tp {
+		case ast.AlterTableRenameColumn:
+			return true
+		case ast.AlterTableChangeColumn:
+			if spec.OldColumnName.Name.O != spec.NewColumns[0].Name.Name.O {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func removesOnlyPartitions(stmt ast.StmtNode) bool {

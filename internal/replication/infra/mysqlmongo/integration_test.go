@@ -455,21 +455,33 @@ func TestAnInterruptedCopyResumesWithoutLosingWhatChangedMeanwhile(t *testing.T)
 
 // What an interruption between a batch and its progress leaves behind, and what
 // a position cleared to have the table copied again does.
+//
+// The gap in the middle makes batches of new documents follow batches of old
+// ones and the other way round; the larger size takes more than one
+// transaction for a batch.
 func TestACopyOverDocumentsAlreadyThereBringsThemUpToDate(t *testing.T) {
-	smallCopies(t, 25)
-	p := newPair(t, ledger, ledgerValidator)
-	p.insert(t, "2026-01-01", 1, 60)
-	_, stop := p.keepRunning(t)
-	p.eventuallyMatches(t)
-	stop()
+	for _, size := range []struct{ batch, rows int }{{25, 150}, {2 * overwriteRows, 3 * overwriteRows}} {
+		t.Run(fmt.Sprintf("%d rows in batches of %d", size.rows, size.batch), func(t *testing.T) {
+			smallCopies(t, size.batch)
+			p := newPair(t, ledger, ledgerValidator)
+			p.insert(t, "2026-01-01", 1, size.rows)
+			_, stop := p.keepRunning(t)
+			p.eventuallyMatches(t)
+			stop()
 
-	p.settle(t, "Id % 2 = 0")
-	p.insert(t, "2026-01-01", 100, 10)
-	if err := PurgeCheckpoints(context.Background(), p.cfg); err != nil {
-		t.Fatalf("PurgeCheckpoints: %v", err)
+			p.settle(t, "Id % 2 = 0")
+			p.insert(t, "2026-01-01", size.rows+100, 10)
+			gap := bson.M{"Id": bson.M{"$gt": size.rows / 3, "$lte": 2 * size.rows / 3}}
+			if _, err := p.collection.DeleteMany(context.Background(), gap); err != nil {
+				t.Fatalf("make a gap in the archive: %v", err)
+			}
+			if err := PurgeCheckpoints(context.Background(), p.cfg); err != nil {
+				t.Fatalf("PurgeCheckpoints: %v", err)
+			}
+			p.keepRunning(t)
+			p.eventuallyMatches(t)
+		})
 	}
-	p.keepRunning(t)
-	p.eventuallyMatches(t)
 }
 
 func TestStoppingAgainAndAgainWhileTheSourceIsWrittenLosesNothing(t *testing.T) {

@@ -404,7 +404,7 @@ func (s *supervisor) applyMonitoring(ctx context.Context, cfg *config.Config) {
 	monitorCtx, cancel := context.WithCancel(ctx)
 	s.monitorCancel = cancel
 
-	app.StartLagAlerting(monitorCtx, cfg, s.log)
+	app.StartLagAlerting(monitorCtx, cfg, s.log, s.currentTasks)
 	app.StartConsistencyChecks(monitorCtx, cfg, s.log, s.currentTasks)
 	if cfg.EnableTableRowCountMonitoring {
 		app.StartRowCountMonitoring(monitorCtx, cfg, s.log, rowCountInterval(cfg), s.currentTasks)

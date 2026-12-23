@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"strconv"
 	"sync"
 	"time"
 
+	"github.com/go-sql-driver/mysql"
 	goredis "github.com/redis/go-redis/v9"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
@@ -135,11 +137,40 @@ func (s *SQLStore) Claims(ctx context.Context) ([]Claim, error) {
 	return claims, rows.Err()
 }
 
+// putAttempts bounds how often a claim is written again after a deadlock.
+const putAttempts = 10
+
+// Put takes the claim, or reports that somebody else holds it.
+//
+// Tasks that start together can deadlock on MySQL: clearing a claim that is not
+// there locks the gap it would be in, and each then waits to insert into the
+// other's. The server rolls one of them back whole, so it is written again.
+// The wait is random, so that several do not meet again.
 func (s *SQLStore) Put(ctx context.Context, c Claim) error {
 	if err := s.ensure(ctx); err != nil {
 		return err
 	}
 
+	for attempt := 1; ; attempt++ {
+		err := s.put(ctx, c)
+		if !isDeadlock(err) || attempt == putAttempts {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(rand.N(time.Duration(attempt) * 20 * time.Millisecond)):
+		}
+	}
+}
+
+// isDeadlock reports MySQL's ER_LOCK_DEADLOCK.
+func isDeadlock(err error) bool {
+	var refused *mysql.MySQLError
+	return errors.As(err, &refused) && refused.Number == 1213
+}
+
+func (s *SQLStore) put(ctx context.Context, c Claim) error {
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return err

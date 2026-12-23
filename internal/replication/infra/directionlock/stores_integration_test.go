@@ -4,14 +4,17 @@ package directionlock
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"testing"
 	"time"
 
+	_ "github.com/go-sql-driver/mysql"
 	goredis "github.com/redis/go-redis/v9"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
+	"github.com/retail-ai-inc/sync/internal/platform/dsn"
 	"github.com/retail-ai-inc/sync/test/harness"
 )
 
@@ -234,5 +237,46 @@ func TestAnAbandonedClaimCanBeTakenOver(t *testing.T) {
 				t.Errorf("after the takeover the store holds %+v", claims)
 			}
 		})
+	}
+}
+
+// Clearing a claim that is not there locks the gap it would be in, and tasks
+// starting together then wait for each other's gap. MySQL ends that by failing
+// one of them, which used to stop the task until the supervisor restarted it.
+func TestTasksStartingTogetherOnMySQLAllTakeTheirClaims(t *testing.T) {
+	const tasks, rounds = 8, 10
+	host, port := harness.SplitHostPort(t, harness.MySQLSource)
+	db, err := sql.Open("mysql", dsn.BuildDSNByType("mysql", map[string]string{
+		"user": "root", "password": "root", "host": host, "port": port}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	schema := harness.UniqueName("claims")
+	if _, err := db.Exec("CREATE DATABASE " + schema); err != nil {
+		t.Fatalf("create the schema: %v", err)
+	}
+	t.Cleanup(func() { _, _ = db.Exec("DROP DATABASE " + schema) })
+
+	store := &SQLStore{DB: db, Schema: schema, Address: "mysql"}
+	for round := 0; round < rounds; round++ {
+		start, failures := make(chan struct{}), make(chan error, tasks)
+		for i := 1; i <= tasks; i++ {
+			go func() {
+				<-start
+				failures <- store.Put(context.Background(), Claim{TaskID: round*tasks + i,
+					Role: RoleSource, Peer: "p", Owner: "o", UpdatedAt: time.Now()})
+			}()
+		}
+		close(start)
+		for i := 0; i < tasks; i++ {
+			if err := <-failures; err != nil {
+				t.Errorf("round %d: %v", round, err)
+			}
+		}
+	}
+	claims, err := store.Claims(context.Background())
+	if err != nil || len(claims) != tasks*rounds {
+		t.Errorf("%d claims were recorded (%v), want %d", len(claims), err, tasks*rounds)
 	}
 }
