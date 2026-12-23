@@ -56,9 +56,8 @@ func main() {
 			"they were meant to change has not changed: %s", strings.Join(unknown, ", "))
 	}
 
-	if _, err := os.Stat("ui/dist"); os.IsNotExist(err) {
-		log.Error("The web UI is missing: run ui/download.sh, which puts it in ui/dist")
-		return
+	if _, err := os.Stat("ui/dist/index.html"); err != nil {
+		log.Fatalf("The web UI is missing: run ui/download.sh, which puts it in ui/dist: %v", err)
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())

@@ -1,7 +1,8 @@
 FROM golang:1.27-alpine AS builder
 
-# Install unzip tool for extracting the UI files
-RUN apk add --no-cache unzip
+# Install the tools that download and unpack the UI. Without curl the download
+# falls back to wget, which does not retry.
+RUN apk add --no-cache curl unzip
 
 # Set the working directory
 WORKDIR /app
