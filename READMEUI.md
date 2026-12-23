@@ -6,7 +6,7 @@ The console is where you create and run replication and backup tasks. Monitoring
 <img width="800" alt="Sign-in page" src="assets/readme/ui/login.png" />
 
 - **Admin account.** On a new control database, the first start creates `admin` with the password in `SYNC_ADMIN_PASSWORD`. Without that variable nobody can sign in until it is set and sync restarts. The variable is read only while there are no accounts. See [The first sign-in](README.md#the-first-sign-in).
-- **Google account.** Available once Google login is enabled under **Settings → Authentication**.
+- **Google account.** Available once Google login is enabled under **Settings → Authentication**. New Google accounts require an administrator to activate them in the user directory before sign-in succeeds.
 
 ## Sync tasks
 <img width="800" alt="Sync task list" src="assets/readme/ui/sync-tasks.png" />

@@ -108,7 +108,10 @@ func AuthCurrentUserHandler(w http.ResponseWriter, r *http.Request) {
 
 // AuthLogoutHandler POST /api/logout
 func AuthLogoutHandler(w http.ResponseWriter, r *http.Request) {
-	app.Logout()
+	if err := app.Logout(domain.ExtractTokenFromHeader(r.Header.Get("Authorization"))); err != nil {
+		http.Error(w, "Failed to end session", http.StatusInternalServerError)
+		return
+	}
 
 	resp := map[string]interface{}{
 		"data":    map[string]interface{}{},

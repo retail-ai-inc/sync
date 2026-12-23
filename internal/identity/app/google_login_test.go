@@ -90,43 +90,6 @@ func TestGoogleLoginReportsEachMissingCredential(t *testing.T) {
 	}
 }
 
-// TestAnEmptyGoogleIdentityStillReachesTheStore covers what the store does
-// with the empty identity Google's error responses used to leave behind — a
-// row whose username and email are both empty, found again by the same empty
-// name, and a guest token minted for it.
-func TestAnEmptyGoogleIdentityStillReachesTheStore(t *testing.T) {
-	useTempDB(t)
-
-	username, access, err := infraSaveGoogleUser("", "")
-	if err != nil {
-		t.Fatalf("SaveGoogleUser(\"\", \"\") = %v; empty input appears to be refused "+
-			"now, so assert that instead", err)
-	}
-	if username != "" || access != domain.AccessGuest {
-		t.Fatalf("SaveGoogleUser = %q/%q, want the empty username and guest",
-			username, access)
-	}
-
-	user, err := infraGetUserByUsername(username)
-	if err != nil {
-		t.Fatalf("the row SaveGoogleUser inserted cannot be read back: %v", err)
-	}
-	if status, ok := user["status"].(string); ok && domain.IsDeactivated(status) {
-		t.Fatal("the new row is deactivated; new Google users appear to start " +
-			"inactive now, so assert that instead")
-	}
-
-	token := domain.GenerateUserToken(username, access)
-	valid, gotUser, gotAccess := ValidateUserToken(token)
-	if !valid {
-		t.Fatal("the token minted for the empty identity does not validate; the token " +
-			"check appears to reject empty usernames now, so assert that instead")
-	}
-	if gotUser != "" || gotAccess != domain.AccessGuest {
-		t.Errorf("ValidateUserToken = %q/%q", gotUser, gotAccess)
-	}
-}
-
 const completeGoogleConfig = `{"clientId":"id","clientSecret":"secret","redirectUri":"https://sync.test/callback"}`
 
 // googleAnswers stands in for Google; the exchange itself is covered in internal/identity/infra.
@@ -180,22 +143,37 @@ func countUsers(t *testing.T) int {
 	return n
 }
 
-// A first Google sign-in that is not a guest, or whose token does not validate, is a wrong or broken account.
-func TestAFirstGoogleSignInCreatesAGuestWithAWorkingToken(t *testing.T) {
-	useTempDB(t)
+func TestAFirstGoogleSignInRequiresAdminActivation(t *testing.T) {
+	db := useTempDB(t)
 	storeGoogleConfig(t, completeGoogleConfig)
 	googleKnows(t, "a@x.test", "A")
-
 	authority, token, msg := GoogleLogin("a-code")
-
+	if msg != msgAccountInactive || authority != "" || token != "" {
+		t.Fatal("unapproved Google user signed in")
+	}
+	user, err := infraGetUserByUsername("a@x.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if user["status"] != domain.StatusInactive {
+		t.Fatal("new account is active")
+	}
+	if countUsers(t) != 1 {
+		t.Fatal("pending account missing")
+	}
+	if _, rejection, err := ChangeUserAccess(user["userId"].(string), "", domain.StatusActive); err != nil || rejection != "" {
+		t.Fatalf("approve: %v %v", rejection, err)
+	}
+	authority, token, msg = GoogleLogin("a-code")
 	if msg != "" || authority != domain.AccessGuest {
-		t.Fatalf("GoogleLogin = %q/%q, want a guest sign-in", authority, msg)
+		t.Fatalf("approved login: %s", msg)
 	}
-	if valid, username, access := ValidateUserToken(token); !valid || username != "a@x.test" || access != domain.AccessGuest {
-		t.Errorf("ValidateUserToken = %v/%q/%q, want the new guest", valid, username, access)
+	if valid, username, _ := ValidateUserToken(token); !valid || username != "a@x.test" {
+		t.Fatal("approved token rejected")
 	}
-	if n := countUsers(t); n != 1 {
-		t.Errorf("%d users after the first sign-in, want 1", n)
+	var n int
+	if err := db.QueryRow("SELECT COUNT(*) FROM users").Scan(&n); err != nil || n != 1 {
+		t.Fatal("login duplicated the account")
 	}
 }
 

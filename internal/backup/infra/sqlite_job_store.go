@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"github.com/retail-ai-inc/sync/internal/platform/secret"
 
 	"github.com/retail-ai-inc/sync/internal/backup/domain"
 	"github.com/retail-ai-inc/sync/internal/platform/sqlite"
@@ -83,6 +84,10 @@ ORDER BY id ASC
 			&outcome.At, &outcome.Status, &outcome.Message); err != nil {
 			return nil, faultAt(StageScan, err)
 		}
+		cfgJSON, err = secret.OpenBackupConfig(cfgJSON)
+		if err != nil {
+			return nil, faultAt(StageScan, err)
+		}
 		job := domain.NewBackupJob(id, enableInt, lastUpdate, lastBackup, nextBackup, cfgJSON)
 		job.SetLastRun(outcome)
 		jobs = append(jobs, job)
@@ -100,11 +105,18 @@ func InsertJob(enable int, now, nextBackup string, config domain.Config) (int64,
 	}
 	defer db.Close()
 
-	cfgBytes, _ := json.Marshal(config)
+	cfgBytes, err := json.Marshal(config)
+	if err != nil {
+		return 0, faultAt(StageInsert, err)
+	}
+	stored, err := secret.SealBackupConfig(string(cfgBytes))
+	if err != nil {
+		return 0, faultAt(StageInsert, err)
+	}
 	res, err := db.Exec(`
 INSERT INTO backup_tasks(enable, last_update_time, last_backup_time, next_backup_time, config_json)
 VALUES(?, ?, ?, ?, ?)
-`, enable, now, "", nextBackup, string(cfgBytes))
+`, enable, now, "", nextBackup, stored)
 	if err != nil {
 		return 0, faultAt(StageInsert, err)
 	}
@@ -125,6 +137,10 @@ func ReadJobRow(id string) (configJSON string, enable int, err error) {
 		Scan(&configJSON, &enable); err != nil {
 		return "", 0, faultAt(StageFetchConfig, err)
 	}
+	configJSON, err = secret.OpenBackupConfig(configJSON)
+	if err != nil {
+		return "", 0, faultAt(StageFetchConfig, err)
+	}
 	return configJSON, enable, nil
 }
 
@@ -137,14 +153,21 @@ func UpdateJob(id, now, nextBackup string, config domain.Config) error {
 	}
 	defer db.Close()
 
-	cfgBytes, _ := json.Marshal(config)
+	cfgBytes, err := json.Marshal(config)
+	if err != nil {
+		return faultAt(StageUpdate, err)
+	}
+	stored, err := secret.SealBackupConfig(string(cfgBytes))
+	if err != nil {
+		return faultAt(StageUpdate, err)
+	}
 	res, err := db.Exec(`
 UPDATE backup_tasks
 SET last_update_time=?,
     next_backup_time=?,
     config_json=?
 WHERE id=?
-`, now, nextBackup, string(cfgBytes), id)
+`, now, nextBackup, stored, id)
 	if err != nil {
 		return faultAt(StageUpdate, err)
 	}

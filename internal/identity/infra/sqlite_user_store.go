@@ -20,26 +20,28 @@ func GetUserByUsername(username string) (map[string]interface{}, error) {
 	defer db.Close()
 
 	row := db.QueryRow(`
-SELECT id, username, password, name, avatar, userId, email, access, status
+SELECT id, username, password, name, avatar, userId, email, access, status, session_version
 FROM users
 WHERE username = ?`, username)
 
 	var id int
+	var sessionVersion int64
 	var password, name, access string
 	var avatar, userId, email sql.NullString // Use sql.NullString for fields that can be NULL
 	var status sql.NullString                // Status can be NULL
 
-	err = row.Scan(&id, &username, &password, &name, &avatar, &userId, &email, &access, &status)
+	err = row.Scan(&id, &username, &password, &name, &avatar, &userId, &email, &access, &status, &sessionVersion)
 	if err != nil {
 		return nil, err
 	}
 
 	user := map[string]interface{}{
-		"id":       id,
-		"username": username,
-		"password": password,
-		"name":     name,
-		"access":   access,
+		"sessionVersion": sessionVersion,
+		"id":             id,
+		"username":       username,
+		"password":       password,
+		"name":           name,
+		"access":         access,
 	}
 
 	if avatar.Valid {
@@ -70,33 +72,52 @@ WHERE username = ?`, username)
 }
 
 func ValidateUser(username, password string) (bool, string, error) {
+	valid, access, _, err := AuthenticateUser(username, password)
+	return valid, access, err
+}
+
+// AuthenticateUser returns the session version from the same account snapshot
+// whose password was checked. A concurrent password reset invalidates that version.
+func AuthenticateUser(username, password string) (bool, string, int64, error) {
 	user, err := GetUserByUsername(username)
 	if err != nil {
 		if err == sql.ErrNoRows {
-			return false, "", nil
+			return false, "", 0, nil
 		}
-		return false, "", err
+		return false, "", 0, err
 	}
-
+	if status, _ := user["status"].(string); domain.IsDeactivated(status) {
+		return false, "", 0, nil
+	}
 	stored, _ := user["password"].(string)
 	matches, needsRehash := domain.PasswordMatches(stored, password)
 	if !matches {
-		return false, "", nil
+		return false, "", 0, nil
 	}
-
-	// The row still holds the password as it was typed. Rewriting it here means
-	// no migration step and no password reset: the cleartext leaves the file the
-	// first time each account is used. A failure to rewrite is not a failure to
-	// log in.
 	if needsRehash {
-		if err := UpdateUserPassword(username, password); err != nil {
-			logrus.Warnf("[Identity] The password for %q is stored in the clear and "+
-				"could not be replaced with a hash: %v", username, err)
+		if err := rehashUserPassword(username, stored, password); err != nil {
+			logrus.Warnf("[Identity] Could not upgrade the stored password for %q: %v", username, err)
 		}
 	}
-
 	access, _ := user["access"].(string)
-	return true, access, nil
+	version, _ := user["sessionVersion"].(int64)
+	return true, access, version, nil
+}
+
+// Upgrading the representation is not a password change. The conditional write
+// also prevents a delayed rehash from overwriting a concurrent password reset.
+func rehashUserPassword(username, stored, password string) error {
+	hashed, err := domain.HashPassword(password)
+	if err != nil {
+		return err
+	}
+	db, err := sqlite.OpenSQLiteDB()
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	_, err = db.Exec("UPDATE users SET password = ? WHERE username = ? AND password = ?", hashed, username, stored)
+	return err
 }
 
 func GetUserData(username string) (map[string]interface{}, error) {
@@ -128,7 +149,7 @@ func UpdateUserPassword(username, newPassword string) error {
 	}
 	defer db.Close()
 
-	res, err := db.Exec("UPDATE users SET password = ? WHERE username = ?", hashed, username)
+	res, err := db.Exec("UPDATE users SET password = ?, session_version = session_version + 1 WHERE username = ?", hashed, username)
 	if err != nil {
 		return err
 	}
@@ -187,8 +208,8 @@ func SaveGoogleUser(email, name string) (string, string, error) {
 
 		// Use email as username
 		_, err = db.Exec(`
-			INSERT INTO users (username, password, name, avatar, email, userId, access)
-			VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			INSERT INTO users (username, password, name, avatar, email, userId, access, status)
+			VALUES (?, ?, ?, ?, ?, ?, ?, 'inactive')`,
 			username,
 			randomPassword,
 			name,

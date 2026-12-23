@@ -75,8 +75,27 @@ func OpenSQLiteDB() (*sql.DB, error) {
 	fresh := os.IsNotExist(statErr)
 
 	dir := filepath.Dir(dbPath)
-	if err := os.MkdirAll(dir, 0755); err != nil {
+	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, fmt.Errorf("failed to create database directory: %v", err)
+	}
+
+	// Create privately before SQLite opens the file, and repair older permissions.
+	file, err := os.OpenFile(dbPath, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, fmt.Errorf("open private control database: %w", err)
+	}
+	err = file.Chmod(0600)
+	closeErr := file.Close()
+	if err != nil {
+		return nil, err
+	}
+	if closeErr != nil {
+		return nil, closeErr
+	}
+	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+		if err := os.Chmod(dbPath+suffix, 0600); err != nil && !os.IsNotExist(err) {
+			return nil, err
+		}
 	}
 
 	// Use advanced connection string with important parameters to handle locking issues
@@ -87,7 +106,6 @@ func OpenSQLiteDB() (*sql.DB, error) {
 
 	// Try to open database connection up to 5 times
 	var db *sql.DB
-	var err error
 	maxRetries := 5
 
 	for i := 0; i < maxRetries; i++ {

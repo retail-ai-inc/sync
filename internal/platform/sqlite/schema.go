@@ -75,7 +75,13 @@ CREATE TABLE IF NOT EXISTS users (
     email      TEXT,
     access     TEXT NOT NULL,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-    status     TEXT DEFAULT 'active'
+    status     TEXT DEFAULT 'active',
+    session_version INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS revoked_tokens (
+ token TEXT PRIMARY KEY,
+ expires_at INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS auth_configs (
@@ -164,7 +170,10 @@ WHERE NOT EXISTS (SELECT 1 FROM config_global WHERE id = 1)`); err != nil {
 		return fmt.Errorf("seed the global configuration: %w", err)
 	}
 
-	return addColumns(db)
+	if err := addColumns(db); err != nil {
+		return err
+	}
+	return migrateBackupCredentials(db)
 }
 
 // addedColumns are columns added to a table that already existed in databases
@@ -172,6 +181,7 @@ WHERE NOT EXISTS (SELECT 1 FROM config_global WHERE id = 1)`); err != nil {
 // table that is there, so a database from before these columns were introduced
 // would otherwise never gain them.
 var addedColumns = []struct{ table, column, definition string }{
+	{"users", "session_version", "INTEGER NOT NULL DEFAULT 0"},
 	{"backup_tasks", "last_run_time", "DATETIME"},
 	{"backup_tasks", "last_run_status", "TEXT"},
 	{"backup_tasks", "last_run_message", "TEXT"},

@@ -11,6 +11,7 @@ import (
 
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/retail-ai-inc/sync/internal/backup/domain"
+	"github.com/retail-ai-inc/sync/internal/platform/secret"
 	"github.com/retail-ai-inc/sync/internal/platform/timex"
 	"github.com/sirupsen/logrus"
 )
@@ -185,6 +186,11 @@ func (e *BackupExecutor) getBackupTask(ctx context.Context, taskID int) (domain.
 
 	if err != nil {
 		return task, fmt.Errorf("failed to query backup task: %w", err)
+	}
+
+	task.ConfigJSON, err = secret.OpenBackupConfig(task.ConfigJSON)
+	if err != nil {
+		return task, fmt.Errorf("open backup credentials: %w", err)
 	}
 
 	// Parse timestamps. A stored value that will not parse used to become the

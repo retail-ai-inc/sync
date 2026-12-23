@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/retail-ai-inc/sync/internal/platform/dsn"
 )
 
 // Config is a backup job's configuration as stored in the config_json column.
@@ -306,6 +308,14 @@ func nested(stored map[string]interface{}, key string) map[string]interface{} {
 func carryPassword(incoming, stored map[string]interface{}) map[string]interface{} {
 	if incoming == nil {
 		return incoming
+	}
+	if raw, ok := incoming["url"].(string); ok {
+		if old, ok := stored["url"].(string); ok {
+			incoming["url"] = dsn.RestoreRedactedURL(raw, old)
+		}
+	}
+	if account, _ := incoming["serviceAccount"].(string); account == RedactedPassword {
+		incoming["serviceAccount"], _ = stored["serviceAccount"].(string)
 	}
 	text, ok := incoming["password"].(string)
 	if !ok || text != RedactedPassword {
