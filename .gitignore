@@ -65,6 +65,7 @@ config.json
 .DS_Store
 .goreleaser.yaml
 dist/
+ui/dist.zip
 
 /sync
 cloudbuild.yaml

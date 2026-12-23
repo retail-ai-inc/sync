@@ -24,7 +24,6 @@ import (
 	"github.com/retail-ai-inc/sync/internal/platform/metrics"
 	"github.com/retail-ai-inc/sync/internal/platform/secret"
 	"github.com/retail-ai-inc/sync/internal/platform/sqlite"
-	"github.com/retail-ai-inc/sync/internal/platform/webui"
 	"github.com/retail-ai-inc/sync/internal/replication/app/pipeline"
 	"github.com/sirupsen/logrus"
 )
@@ -58,12 +57,8 @@ func main() {
 	}
 
 	if _, err := os.Stat("ui/dist"); os.IsNotExist(err) {
-		log.Info("ui/dist directory does not exist, extracting ui/dist.zip...")
-		if err := webui.UnzipDistFile("ui/dist.zip", "ui/"); err != nil {
-			log.Errorf("Error unzipping dist.zip: %v", err)
-			return
-		}
-		log.Info("ui/dist directory extracted successfully.")
+		log.Error("The web UI is missing: run ui/download.sh, which puts it in ui/dist")
+		return
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())

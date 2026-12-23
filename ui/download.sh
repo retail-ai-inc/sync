@@ -1,0 +1,34 @@
+#!/bin/sh
+# Downloads the web UI named in version.env and unpacks it into ui/dist.
+set -eu
+
+cd "$(dirname "$0")"
+. ./version.env
+
+url="https://github.com/retail-ai-inc/sync-ui/releases/download/$UI_VERSION/dist.zip"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+echo "Downloading the UI $UI_VERSION"
+if command -v curl >/dev/null 2>&1; then
+	curl -fsSL --retry 3 -o "$work/dist.zip" "$url"
+else
+	wget -q -O "$work/dist.zip" "$url"
+fi
+
+if command -v sha256sum >/dev/null 2>&1; then
+	actual=$(sha256sum "$work/dist.zip" | cut -d ' ' -f 1)
+else
+	actual=$(shasum -a 256 "$work/dist.zip" | cut -d ' ' -f 1)
+fi
+if [ "$actual" != "$UI_SHA256" ]; then
+	echo "The UI $UI_VERSION has SHA-256 $actual, and version.env expects $UI_SHA256" >&2
+	exit 1
+fi
+
+# Replaced and not unpacked over: file names carry a content hash, so files of
+# another version would stay behind.
+unzip -q "$work/dist.zip" -d "$work"
+rm -rf dist
+mv "$work/dist" dist
+echo "Unpacked into ui/dist"

@@ -8,6 +8,9 @@ download:
 	go mod tidy
 	go vet .
 
+ui: ## download the web UI named in ui/version.env
+	sh ui/download.sh
+
 build:
 	go build -buildvcs=false -o sync ./cmd/sync
 
@@ -51,4 +54,4 @@ cover: ## statement coverage over the whole repo, including the tagged tests
 clean: ## remove the output binary from go build, as well as go install and build cache
 	go clean -i -r -cache
 
-.PHONY: all download build build-race build-slim lint lint-upgrade test vet-tags test-integration cover clean
+.PHONY: all download ui build build-race build-slim lint lint-upgrade test vet-tags test-integration cover clean
