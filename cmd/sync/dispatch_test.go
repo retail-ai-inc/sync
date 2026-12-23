@@ -23,7 +23,7 @@ func quietLog() *logrus.Logger {
 }
 
 func TestTheDispatchKnowsEveryEngine(t *testing.T) {
-	for _, engine := range []string{"mongodb", "mysql", "mariadb", "postgresql", "redis"} {
+	for _, engine := range []string{"mongodb", "mysql", "mariadb", "postgresql", "redis", "mysql-mongodb"} {
 		t.Run(engine, func(t *testing.T) {
 			sc := baseTask()
 			sc.Type = engine

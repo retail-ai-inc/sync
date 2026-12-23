@@ -90,6 +90,21 @@ func TestOnlyTheEnabledTasksWritingIntoThePromotedTargetAreStopped(t *testing.T)
 	}
 }
 
+// A task from MySQL into the promoted MongoDB writes there as much as a MongoDB
+// task does.
+func TestATaskFromAnotherEngineIntoThePromotedTargetIsStoppedToo(t *testing.T) {
+	const osaka = "osaka:27017/pay"
+	tasks := []config.SyncConfig{
+		{ID: 1, Enable: true, Type: "mongodb", SourceConnection: "mongodb://tokyo:27017/pay", TargetConnection: "mongodb://" + osaka},
+		{ID: 2, Enable: true, Type: "mysql-mongodb", SourceConnection: "u:p@tcp(tokyo:3306)/pay", TargetConnection: "mongodb://u:p@" + osaka},
+	}
+	for _, promoted := range tasks {
+		if got := tasksWritingInto(tasks, promoted); !reflect.DeepEqual(got, []int{1, 2}) {
+			t.Errorf("promoting task %d's target stops %v, want both", promoted.ID, got)
+		}
+	}
+}
+
 // A task that could not be stopped is reported as such, not as a failed
 // promotion: the marker is already on the target, and "try again" is the wrong
 // advice when what is needed is to stop that task by hand.

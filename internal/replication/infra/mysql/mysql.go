@@ -605,6 +605,9 @@ type MyEventHandler struct {
 	// by default because the two sides then drift apart silently, which is not a
 	// thing payment data may do.
 	allowKeyless bool
+	// rowsOnly means the target has no schema to carry a DDL statement to, so
+	// planDDL decides between passing one over and stopping for it.
+	rowsOnly bool
 }
 
 func (h *MyEventHandler) flavour() dialect {

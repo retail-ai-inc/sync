@@ -217,6 +217,29 @@ func TestLoadSyncTasks(t *testing.T) {
 	}
 }
 
+// Both connections used to be built for the one engine a task names, so a MongoDB
+// target of a MySQL source came out as a MySQL connection string.
+func TestATaskBetweenTwoEnginesGetsAConnectionForEach(t *testing.T) {
+	db := newConfigDB(t)
+	if _, err := db.Exec(`INSERT INTO sync_tasks (id, enable, config_json) VALUES (1, 1, ?)`,
+		`{"type": "mysql-mongodb",
+		  "sourceConn": {"user":"u","password":"p","host":"tokyo","port":"3306","database":"shop"},
+		  "targetConn": {"user":"u","password":"p","host":"osaka","port":"27017","database":"archive"}}`); err != nil {
+		t.Fatalf("seed sync_tasks: %v", err)
+	}
+
+	got, err := loadSyncTasks(db)
+	if err != nil || len(got) != 1 {
+		t.Fatalf("loadSyncTasks = %d tasks, %v", len(got), err)
+	}
+	if !strings.HasPrefix(got[0].SourceConnection, "u:p@tcp(tokyo:3306)/shop") {
+		t.Errorf("SourceConnection = %q, want a MySQL one", got[0].SourceConnection)
+	}
+	if !strings.HasPrefix(got[0].TargetConnection, "mongodb://u:p@osaka:27017/archive") {
+		t.Errorf("TargetConnection = %q, want a MongoDB one", got[0].TargetConnection)
+	}
+}
+
 func TestLoadSyncTasksOrdersByID(t *testing.T) {
 	db := newConfigDB(t)
 	for _, id := range []int{3, 1, 2} {

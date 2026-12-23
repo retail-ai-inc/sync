@@ -1,0 +1,266 @@
+package mysqlmongo
+
+import (
+	"errors"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/go-mysql-org/go-mysql/schema"
+	"go.mongodb.org/mongo-driver/v2/bson"
+
+	"github.com/retail-ai-inc/sync/internal/replication/domain"
+	"github.com/retail-ai-inc/sync/internal/replication/infra/security"
+)
+
+// ledgerLines describes the replicated table as canal does.
+func ledgerLines() *schema.Table {
+	table := &schema.Table{Schema: "shop", Name: "LedgerLines"}
+	table.AddColumn("Id", "bigint unsigned", "", "auto_increment")
+	table.AddColumn("Direction", "enum('DEBIT','CREDIT')", "utf8mb4_unicode_ci", "")
+	table.AddColumn("Amount", "decimal(20,4)", "", "")
+	table.AddColumn("BookedOn", "date", "", "")
+	table.AddColumn("SettledAt", "datetime(6)", "", "")
+	table.PKColumns = []int{0, 3}
+	return table
+}
+
+func shapeFor(t *testing.T, table *schema.Table, policy security.TableSecurity) *shape {
+	t.Helper()
+
+	s, err := shapeOf(table, policy)
+	if err != nil {
+		t.Fatalf("shapeOf: %v", err)
+	}
+	return s
+}
+
+func decimal(t *testing.T, text string) bson.Decimal128 {
+	t.Helper()
+
+	d, err := bson.ParseDecimal128(text)
+	if err != nil {
+		t.Fatalf("parse %q: %v", text, err)
+	}
+	return d
+}
+
+// A failure means a row's document depends on whether the copy or the stream
+// carried it, so a comparison would report differences that are not in the data.
+func TestTheCopyAndTheStreamGiveOneDocument(t *testing.T) {
+	s := shapeFor(t, ledgerLines(), security.TableSecurity{})
+
+	streamed, err := s.document([]interface{}{
+		uint64(7), int64(2), "1234567890123456.7800", "2026-12-31", "2026-12-31 23:59:59.123456"})
+	if err != nil {
+		t.Fatalf("the stream's row: %v", err)
+	}
+	copied, err := s.document([]interface{}{
+		int64(7), []byte("CREDIT"), []byte("1234567890123456.7800"), []byte("2026-12-31"),
+		[]byte("2026-12-31 23:59:59.123456")})
+	if err != nil {
+		t.Fatalf("the copy's row: %v", err)
+	}
+
+	want := bson.D{
+		{Key: "Id", Value: int64(7)},
+		{Key: "Direction", Value: "CREDIT"},
+		{Key: "Amount", Value: decimal(t, "1234567890123456.7800")},
+		{Key: "BookedOn", Value: time.Date(2026, 12, 31, 0, 0, 0, 0, time.UTC)},
+		{Key: "SettledAt", Value: time.Date(2026, 12, 31, 23, 59, 59, 123456000, time.UTC)},
+		{Key: "SettledAtRaw", Value: "2026-12-31 23:59:59.123456"},
+	}
+	if !reflect.DeepEqual(streamed, want) {
+		t.Errorf("streamed = %v\nwant       %v", streamed, want)
+	}
+	if !reflect.DeepEqual(copied, want) {
+		t.Errorf("copied = %v\nwant     %v", copied, want)
+	}
+}
+
+func TestAbsentValuesStayAbsent(t *testing.T) {
+	s := shapeFor(t, ledgerLines(), security.TableSecurity{})
+
+	doc, err := s.document([]interface{}{uint64(1), int64(1), "0.0000", "2026-01-01", nil})
+	if err != nil {
+		t.Fatalf("document: %v", err)
+	}
+	for _, field := range doc {
+		if strings.HasPrefix(field.Key, "SettledAt") && field.Value != nil {
+			t.Errorf("%s = %v, want null", field.Key, field.Value)
+		}
+	}
+}
+
+func columnOf(t *testing.T, rawType string) column {
+	t.Helper()
+
+	table := &schema.Table{Schema: "shop", Name: "t"}
+	table.AddColumn("id", "int", "", "")
+	table.AddColumn("c", rawType, "", "")
+	table.PKColumns = []int{0}
+	return shapeFor(t, table, security.TableSecurity{}).columns[1]
+}
+
+func TestEveryColumnTypeReadsTheSameFromEitherSide(t *testing.T) {
+	tests := []struct {
+		rawType          string
+		streamed, copied interface{}
+		want             interface{}
+	}{
+		{"tinyint", int8(-1), int64(-1), int64(-1)},
+		{"mediumint unsigned", uint32(16777215), int64(16777215), int64(16777215)},
+		{"bigint unsigned", uint64(9223372036854775807), []byte("9223372036854775807"), int64(9223372036854775807)},
+		{"year", int(2026), int64(2026), int64(2026)},
+		{"float", float32(1.1), float32(1.1), 1.1},
+		{"double", 1.1, 1.1, 1.1},
+		{"decimal(65,30)", "-0.10", []byte("-0.10"), decimal(t, "-0.10")},
+		{"timestamp", "2026-01-02 03:04:05", []byte("2026-01-02 03:04:05"),
+			time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)},
+		{"time", "12:34:56", []byte("12:34:56"), "12:34:56"},
+		{"bit(9)", int64(257), []byte{1, 1}, int64(257)},
+		{"set('a','b,c','d')", int64(6), []byte("b,c,d"), "b,c,d"},
+		{"json", []byte(`{"b":1,"a":"<x>"}`), []byte(`{"a": "<x>", "b": 1}`), `{"a":"<x>","b":1}`},
+		{"binary(4)", "ab", []byte("ab\x00\x00"), bson.Binary{Data: []byte("ab\x00\x00")}},
+		{"blob", []byte{0xff}, []byte{0xff}, bson.Binary{Data: []byte{0xff}}},
+		{"text", []byte("日本"), []byte("日本"), "日本"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.rawType, func(t *testing.T) {
+			c := columnOf(t, tt.rawType)
+			for side, value := range map[string]interface{}{"stream": tt.streamed, "copy": tt.copied} {
+				got, _, err := c.convert(value)
+				if err != nil {
+					t.Fatalf("%s: %v", side, err)
+				}
+				if !reflect.DeepEqual(got, tt.want) {
+					t.Errorf("%s = %#v, want %#v", side, got, tt.want)
+				}
+			}
+		})
+	}
+}
+
+// A value written as something close to it is an error nobody would find.
+func TestAValueWithNoExactEquivalentStopsTheTask(t *testing.T) {
+	tests := []struct {
+		name, rawType string
+		value         interface{}
+	}{
+		{"an integer past the largest long", "bigint unsigned", uint64(9223372036854775808)},
+		{"a decimal past 34 digits", "decimal(65,0)", strings.Repeat("9", 40)},
+		{"a decimal that has been a float", "decimal(20,4)", 1.1},
+		{"a zero date", "date", "0000-00-00"},
+		{"a zero datetime", "datetime(6)", "0000-00-00 00:00:00.000000"},
+		{"an enum number the column does not have", "enum('a')", int64(2)},
+		{"text that is not UTF-8", "varchar(10)", "\xff\xfe"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			table := &schema.Table{Schema: "shop", Name: "t"}
+			table.AddColumn("id", "int", "", "")
+			table.AddColumn("c", tt.rawType, "", "")
+			table.PKColumns = []int{0}
+
+			_, err := shapeFor(t, table, security.TableSecurity{}).
+				document([]interface{}{int32(42), tt.value})
+			if !errors.Is(err, domain.ErrUnrecoverable) {
+				t.Fatalf("err = %v, want the task stopped", err)
+			}
+			if !strings.Contains(err.Error(), "shop.t.c") || !strings.Contains(err.Error(), "id=42") {
+				t.Errorf("err = %v, want the column and the row named", err)
+			}
+		})
+	}
+}
+
+func TestEnumValuesAreReadWithTheirQuotesAndCommas(t *testing.T) {
+	got, err := labelsOf(`enum('a','it''s','b,c','')`)
+	if err != nil {
+		t.Fatalf("labelsOf: %v", err)
+	}
+	if want := []string{"a", "it's", "b,c", ""}; !reflect.DeepEqual(got, want) {
+		t.Errorf("labels = %q, want %q", got, want)
+	}
+	for _, broken := range []string{"enum", "enum(a)", "enum('a"} {
+		if _, err := labelsOf(broken); err == nil {
+			t.Errorf("labelsOf(%q) was accepted", broken)
+		}
+	}
+}
+
+// A partitioned table has its partitioning column in the primary key, and a row
+// whose date is corrected must still find the document it already has.
+func TestAnAutoIncrementColumnIdentifiesARowByItself(t *testing.T) {
+	table := ledgerLines()
+	if got := shapeFor(t, table, security.TableSecurity{}).identityNames(); !reflect.DeepEqual(got, []string{"Id"}) {
+		t.Errorf("identity = %v, want Id alone", got)
+	}
+
+	table.Columns[0].IsAuto = false
+	want := []string{"Id", "BookedOn"}
+	if got := shapeFor(t, table, security.TableSecurity{}).identityNames(); !reflect.DeepEqual(got, want) {
+		t.Errorf("identity = %v, want the whole key %v", got, want)
+	}
+}
+
+func TestATableThatCannotBeConvertedIsRefusedBeforeItIsRead(t *testing.T) {
+	tests := []struct {
+		name  string
+		build func(*schema.Table)
+	}{
+		{"no primary key", func(t *schema.Table) { t.PKColumns = nil }},
+		{"a column in the way of the raw companion", func(t *schema.Table) {
+			t.AddColumn("SettledAtRaw", "varchar(30)", "utf8mb4_bin", "")
+		}},
+		{"text in another character set", func(t *schema.Table) {
+			t.AddColumn("Note", "varchar(30)", "sjis_japanese_ci", "")
+		}},
+		{"a point", func(t *schema.Table) { t.AddColumn("Place", "point", "", "") }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			table := ledgerLines()
+			tt.build(table)
+			if _, err := shapeOf(table, security.TableSecurity{}); !errors.Is(err, domain.ErrUnrecoverable) {
+				t.Errorf("err = %v, want it refused", err)
+			}
+		})
+	}
+}
+
+func rule(field string) security.TableSecurity {
+	return security.TableSecurity{SecurityEnabled: true,
+		FieldSecurity: []security.FieldSecurityConfig{{Field: field, SecurityType: "masked"}}}
+}
+
+// The companion field holds the same value, so masking only the date would leave
+// it readable right beside it.
+func TestMaskingAColumnMasksItsRawCompanionToo(t *testing.T) {
+	doc, err := shapeFor(t, ledgerLines(), rule("settledat")).document([]interface{}{
+		uint64(1), int64(1), "1.0000", "2026-01-01", "2026-01-02 03:04:05.123456"})
+	if err != nil {
+		t.Fatalf("document: %v", err)
+	}
+	for _, field := range doc {
+		if field.Key == "SettledAtRaw" && strings.Contains(field.Value.(string), "2026") {
+			t.Errorf("SettledAtRaw = %v, want it masked", field.Value)
+		}
+		if at, ok := field.Value.(time.Time); ok && field.Key == "SettledAt" && !at.IsZero() {
+			t.Errorf("SettledAt = %v, want it masked", at)
+		}
+	}
+}
+
+func TestAFieldSecurityRuleThatCannotBeHonouredIsRefused(t *testing.T) {
+	for name, field := range map[string]string{
+		"the key itself": "Id", "no such column": "Amuont", "a path into a column": "Amount.value",
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := shapeOf(ledgerLines(), rule(field)); !errors.Is(err, domain.ErrUnrecoverable) {
+				t.Errorf("err = %v, want it refused", err)
+			}
+		})
+	}
+}

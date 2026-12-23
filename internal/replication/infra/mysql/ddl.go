@@ -36,6 +36,17 @@ const (
 	// a second on a busy source. A refusal metric that says that is a metric
 	// nobody can read.
 	ddlNotSchema
+	// ddlPass: the statement names a replicated table and the target needs
+	// nothing done for it, on a target that has no schema of its own. Unlike a
+	// skip it is said out loud, because it did happen to replicated data.
+	ddlPass
+)
+
+const (
+	// kindRowsRetained: the source dropped rows and the target keeps them.
+	kindRowsRetained = "rows_retained"
+	// kindNoTargetSchema: the target has no schema for the change to apply to.
+	kindNoTargetSchema = "no_target_schema"
 )
 
 type ddlDecision struct {
@@ -134,6 +145,45 @@ func isDestructive(stmt ast.StmtNode) (bool, string) {
 		}
 	}
 	return false, ""
+}
+
+// planWithoutSchema decides what a schema change to a replicated table means to
+// a target that holds documents.
+//
+// Emptying or dropping a partition is how the source sheds rows it no longer
+// keeps, and the target is where they are kept, so it is passed over. That
+// covers those two statements and nothing wider: truncating the whole table is
+// as likely a mistake as a decision, exchanging a partition brings rows in that
+// the binlog never carries, and dropping a column makes the next change to an old
+// row remove the field from its document. Those stop the task, and an operator
+// lets them past.
+func planWithoutSchema(stmt ast.StmtNode) ddlDecision {
+	if removesOnlyPartitions(stmt) {
+		return ddlDecision{action: ddlPass, kind: kindRowsRetained,
+			reason: "removes a partition's rows from the source, and the target keeps them"}
+	}
+	if destructive, why := isDestructive(stmt); destructive {
+		return ddlDecision{action: ddlBlock, reason: why}
+	}
+	return ddlDecision{action: ddlPass, kind: kindNoTargetSchema,
+		reason: "changes the table's shape, and the target has none. Documents take " +
+			"the new shape when their row next changes; the ones already written are " +
+			"left as they are"}
+}
+
+func removesOnlyPartitions(stmt ast.StmtNode) bool {
+	alter, ok := stmt.(*ast.AlterTableStmt)
+	if !ok || len(alter.Specs) == 0 {
+		return false
+	}
+	for _, spec := range alter.Specs {
+		switch spec.Tp {
+		case ast.AlterTableDropPartition, ast.AlterTableTruncatePartition:
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // replicatesSchema reports whether a database a DDL statement names is the one
@@ -238,6 +288,11 @@ func (h *MyEventHandler) planDDL(defaultSchema, query string) ([]ddlDecision, er
 				kind = "another_database"
 			}
 			decisions = append(decisions, ddlDecision{action: ddlSkip, reason: reason, kind: kind})
+			continue
+		}
+
+		if h.rowsOnly {
+			decisions = append(decisions, planWithoutSchema(stmt))
 			continue
 		}
 

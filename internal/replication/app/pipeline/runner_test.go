@@ -1180,6 +1180,8 @@ func TestPermanentApplyFailureIsDecidedBySQLState(t *testing.T) {
 		"Error 1146 (42S02): Table 'bench.nopk' doesn't exist",
 		"Error 1054 (42S22): Unknown column 'gone' in 'field list'",
 		"Error 1142 (42000): INSERT command denied to user",
+		// As a bulk write reports it, which does not name the code.
+		`bulk write exception: write errors: [Document failed validation: {"failingDocumentId": 1}]`,
 	}
 	for _, text := range permanent {
 		if !permanentApplyFailure(errors.New(text)) {

@@ -39,6 +39,13 @@ type Reader struct {
 	// this task refuses to carry, and spends that decision. Nil refuses
 	// everything, which is what a task with no control database should do.
 	AllowDDL func(statement string) (bool, error)
+	// Render turns row events into changes for a target that is not SQL. Nil
+	// renders SQL statements. With it set, a schema change is never applied to
+	// the target, which has no schema to change.
+	Render RowRenderer
+	// OnRetained is told of every statement that removed rows from the source and
+	// was passed over so the target keeps them. Only used with Render.
+	OnRetained func(statement string)
 
 	canal *canal.Canal
 	conv  *MyEventHandler
@@ -340,6 +347,7 @@ func (r *Reader) converter() *MyEventHandler {
 		discovering:      discovering,
 		sourceDatabase:   dsn.GetDatabaseName(r.Config.Type, r.Config.SourceConnection),
 		allowKeyless:     r.AllowKeyless,
+		rowsOnly:         r.Render != nil,
 	}
 	h.sink = func(stmt *statement) error {
 		if stmt == nil {
@@ -358,11 +366,12 @@ func (r *Reader) converter() *MyEventHandler {
 
 func (r *Reader) OnRow(e *canal.RowsEvent) error {
 	before := len(r.tx)
-	if err := r.conv.OnRow(e); err != nil {
+	if err := r.renderRows(e); err != nil {
 		return err
 	}
 	if len(r.tx) == before {
-		// The converter produced nothing, so no mapping covers this table.
+		// Nothing was produced: no mapping covers this table, or the task drops this
+		// kind of change.
 		metrics.CountFiltered(r.Labels, len(e.Rows))
 		return nil
 	}
@@ -377,13 +386,41 @@ func (r *Reader) OnRow(e *canal.RowsEvent) error {
 	for i := before; i < len(r.tx); i++ {
 		r.tx[i].NS = ns
 		r.tx[i].SourceTime = at
-		r.tx[i].Key = rowKey(e, i-before)
+		if r.Render == nil {
+			r.tx[i].Key = rowKey(e, i-before)
+		}
 	}
 	if len(r.tx) > before {
 		if _, seen := r.appliedSince[ns.String()]; !seen {
 			r.appliedSince[ns.String()] = time.Now()
 		}
 	}
+	return nil
+}
+
+// renderRows adds what a row event amounts to on the target to the open
+// transaction.
+func (r *Reader) renderRows(e *canal.RowsEvent) error {
+	if r.Render == nil {
+		return r.conv.OnRow(e)
+	}
+	if len(r.conv.targetsFor(e.Table.Schema, e.Table.Name)) == 0 {
+		// The include pattern is not anchored, so a table whose name only starts with
+		// a mapped one's arrives here too.
+		return nil
+	}
+	if err := sameWidth(e, e.Table, e.Table.Schema, e.Table.Name); err != nil {
+		return err
+	}
+	if e.Header != nil && e.Header.Timestamp > 0 {
+		at := time.Unix(int64(e.Header.Timestamp), 0)
+		metrics.SetReadLag(r.Labels, time.Since(at).Seconds())
+	}
+	events, err := r.Render(e)
+	if err != nil {
+		return err
+	}
+	r.tx = append(r.tx, events...)
 	return nil
 }
 
@@ -456,6 +493,12 @@ func (r *Reader) OnDDL(header *replication.EventHeader, pos mysql.Position, e *r
 			// replication has halted under one that means nothing happened.
 			metrics.CountDDLSkipped(r.Labels, decision.kind)
 			r.Logger.Debugf("[MySQL][DDL] Skipping %q: %s", e.Query, decision.reason)
+		case ddlPass:
+			metrics.CountDDLSkipped(r.Labels, decision.kind)
+			r.Logger.Warnf("[MySQL][DDL] Passing over %q: it %s", e.Query, decision.reason)
+			if decision.kind == kindRowsRetained && r.OnRetained != nil {
+				r.OnRetained(string(e.Query))
+			}
 		case ddlBlock:
 			if !asked {
 				asked = true
@@ -581,6 +624,14 @@ func (r *Reader) checkReordering(defaultSchema, query string, at time.Time) erro
 // events waiting it closes a transaction that produced no XID; with none it is
 // the heartbeat, carrying a position so a restart does not re-read empty log.
 func (r *Reader) OnPosSynced(header *replication.EventHeader, pos mysql.Position, set mysql.GTIDSet, _ bool) error {
+	select {
+	case <-r.done:
+		// canal calls this once more as it closes, from the goroutine closing it, while
+		// its own may still be inside a callback. Nothing reads any more, so there is
+		// nothing to hand over and the state the two would share is left alone.
+		return nil
+	default:
+	}
 	if len(r.tx) > 0 {
 		r.inTransaction = false
 		return r.handOver(pos, set, header)

@@ -407,8 +407,8 @@ ORDER BY id ASC
 					}
 				}
 
-				sc.SourceConnection = dsn.BuildDSNByType(sc.Type, extra.SourceConn)
-				sc.TargetConnection = dsn.BuildDSNByType(sc.Type, extra.TargetConn)
+				sc.SourceConnection = dsn.BuildDSNByType(dsn.SourceType(sc.Type), extra.SourceConn)
+				sc.TargetConnection = dsn.BuildDSNByType(dsn.TargetType(sc.Type), extra.TargetConn)
 
 				if len(sc.Mappings) == 0 {
 					sc.Mappings = []DatabaseMapping{

@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/retail-ai-inc/sync/internal/platform/dsn"
 	"github.com/retail-ai-inc/sync/internal/platform/resilience"
 	"github.com/retail-ai-inc/sync/internal/replication/infra/mongodb"
 	"github.com/retail-ai-inc/sync/internal/replication/infra/mysql"
+	"github.com/retail-ai-inc/sync/internal/replication/infra/mysqlmongo"
 	"github.com/retail-ai-inc/sync/internal/replication/infra/redis"
 	"strconv"
 	"strings"
@@ -422,6 +424,10 @@ func syncerFor(sc config.SyncConfig, global *config.Config, log *logrus.Logger) 
 		return func(ctx context.Context) error {
 			return replicationapp.NewMySQLSyncer(sc, log).Start(ctx)
 		}
+	case dsn.MySQLToMongoDB:
+		return func(ctx context.Context) error {
+			return replicationapp.NewMySQLToMongoDBSyncer(sc, log).Start(ctx)
+		}
 	case "postgresql":
 		return func(ctx context.Context) error {
 			return replicationapp.NewPostgreSQLSyncer(sc, log).Start(ctx)
@@ -479,6 +485,8 @@ func purgeCheckpointsFor(sc config.SyncConfig) error {
 		return mongodb.PurgeCheckpoints(ctx, sc)
 	case "mysql", "mariadb":
 		return mysql.PurgeCheckpoints(ctx, sc)
+	case dsn.MySQLToMongoDB:
+		return mysqlmongo.PurgeCheckpoints(ctx, sc)
 	case "redis":
 		return redis.PurgeCheckpoints(ctx, sc)
 	}

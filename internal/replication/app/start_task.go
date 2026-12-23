@@ -5,6 +5,7 @@ import (
 	"github.com/retail-ai-inc/sync/internal/replication/infra"
 	"github.com/retail-ai-inc/sync/internal/replication/infra/mongodb"
 	"github.com/retail-ai-inc/sync/internal/replication/infra/mysql"
+	"github.com/retail-ai-inc/sync/internal/replication/infra/mysqlmongo"
 	"github.com/retail-ai-inc/sync/internal/replication/infra/postgresql"
 	"github.com/retail-ai-inc/sync/internal/replication/infra/redis"
 	"github.com/sirupsen/logrus"
@@ -22,7 +23,7 @@ func StartTask(id string) error { return infra.SetEnable(id, true) }
 // (T-010).
 func StopTask(id string) error { return infra.SetEnable(id, false) }
 
-// The four engine adapters, constructed by the process entry point once per
+// The engine adapters, constructed by the process entry point once per
 // configured task. MySQL, MongoDB and Redis run through the shared pipeline:
 // batches cut only on source transaction boundaries, each batch applied
 // atomically with the position that points past it.
@@ -32,6 +33,12 @@ func NewMongoDBSyncer(cfg config.SyncConfig, globalConfig *config.Config, logger
 
 func NewMySQLSyncer(cfg config.SyncConfig, logger *logrus.Logger) *mysql.Syncer {
 	return mysql.NewSyncer(cfg, logger)
+}
+
+// NewMySQLToMongoDBSyncer replicates MySQL tables into MongoDB collections: the
+// MySQL engine's binlog stream in front of the MongoDB engine's applier.
+func NewMySQLToMongoDBSyncer(cfg config.SyncConfig, logger *logrus.Logger) *mysqlmongo.Syncer {
+	return mysqlmongo.NewSyncer(cfg, logger)
 }
 
 func NewPostgreSQLSyncer(cfg config.SyncConfig, logger *logrus.Logger) *postgresql.Syncer {

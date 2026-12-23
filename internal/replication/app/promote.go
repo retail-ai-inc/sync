@@ -79,10 +79,10 @@ func stopTasksWritingInto(promoted config.SyncConfig) ([]int, error) {
 // database: the same endpoint as the direction lock names it, without
 // credentials, so two tasks connecting as different users still match.
 func tasksWritingInto(tasks []config.SyncConfig, promoted config.SyncConfig) []int {
-	target := dsn.Endpoint(promoted.Type, promoted.TargetConnection)
+	target := dsn.Endpoint(dsn.TargetType(promoted.Type), promoted.TargetConnection)
 	var ids []int
 	for _, task := range tasks {
-		if task.Enable && dsn.Endpoint(task.Type, task.TargetConnection) == target {
+		if task.Enable && dsn.Endpoint(dsn.TargetType(task.Type), task.TargetConnection) == target {
 			ids = append(ids, task.ID)
 		}
 	}
@@ -129,7 +129,8 @@ func loadTask(id string) (config.SyncConfig, error) {
 // withTargetLock opens the direction-claim store on a task's target, whatever
 // engine it is, and hands it to the caller.
 func withTargetLock(ctx context.Context, cfg config.SyncConfig, use func(directionlock.Store) error) error {
-	switch strings.ToLower(cfg.Type) {
+	engine := strings.ToLower(dsn.TargetType(cfg.Type))
+	switch engine {
 	case "mysql", "mariadb":
 		db, err := sql.Open("mysql", cfg.TargetConnection)
 		if err != nil {
@@ -138,8 +139,8 @@ func withTargetLock(ctx context.Context, cfg config.SyncConfig, use func(directi
 		defer db.Close()
 		return use(&directionlock.SQLStore{
 			DB:      db,
-			Schema:  dsn.GetDatabaseName(cfg.Type, cfg.TargetConnection),
-			Address: dsn.Endpoint(cfg.Type, cfg.TargetConnection),
+			Schema:  dsn.GetDatabaseName(engine, cfg.TargetConnection),
+			Address: dsn.Endpoint(engine, cfg.TargetConnection),
 		})
 
 	case "postgresql", "postgres":
@@ -152,7 +153,7 @@ func withTargetLock(ctx context.Context, cfg config.SyncConfig, use func(directi
 		// own guard addresses the table unqualified for that reason.
 		return use(&directionlock.SQLStore{
 			DB:                   db,
-			Address:              dsn.Endpoint(cfg.Type, cfg.TargetConnection),
+			Address:              dsn.Endpoint(engine, cfg.TargetConnection),
 			NumberedPlaceholders: true,
 		})
 
@@ -163,8 +164,8 @@ func withTargetLock(ctx context.Context, cfg config.SyncConfig, use func(directi
 		}
 		defer func() { _ = client.Disconnect(ctx) }()
 		return use(&directionlock.MongoStore{
-			Database: client.Database(dsn.GetDatabaseName(cfg.Type, cfg.TargetConnection)),
-			Address:  dsn.Endpoint(cfg.Type, cfg.TargetConnection),
+			Database: client.Database(dsn.GetDatabaseName(engine, cfg.TargetConnection)),
+			Address:  dsn.Endpoint(engine, cfg.TargetConnection),
 		})
 
 	case "redis":

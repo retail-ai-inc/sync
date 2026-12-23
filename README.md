@@ -72,6 +72,9 @@ Create standalone databases outside of your production database servers with the
 - For MySQL/MariaDB sources:
   - A MySQL or MariaDB instance with binlog enabled (ROW or MIXED format recommended) and a user with replication privileges.
   - A target MySQL or MariaDB instance with write permissions.
+- For MySQL to MongoDB:
+  - A MySQL source as above, with `binlog_row_image=FULL` and `gtid_mode=ON`.
+  - A MongoDB target that is a replica set or a sharded cluster. Each collection must already exist, with a unique index on the source table's auto-increment column (or on its whole primary key when it has none).
 - For PostgreSQL sources:
   - A PostgreSQL instance with logical replication enabled and a replication slot created.
   - A target PostgreSQL instance with write permissions.
@@ -138,6 +141,12 @@ Upon restart, the tool resumes from the stored state (resume token for MongoDB, 
 
 - MongoDB: MongoDB Change Streams require a replica set or sharded cluster. See [Convert Standalone to Replica Set](https://www.mongodb.com/docs/manual/tutorial/convert-standalone-to-replica-set/).
 - MySQL/MariaDB: MySQL/MariaDB binlog-based incremental sync requires ROW binlog format and `binlog_row_image=FULL`. With `MINIMAL` the binlog carries only the changed columns, which cannot be told apart from real NULLs, so a task refuses to start rather than write NULL over columns nobody touched.
+- MySQL to MongoDB (task type `mysql-mongodb`): Each row becomes one document with the table's column names. The task must list its tables.
+  - `DECIMAL` is stored as `Decimal128`, integers as `long`, and dates and times as UTC dates. A date holds milliseconds, so a `DATETIME` or `TIMESTAMP` finer than that also gets a `<column>Raw` field with the full text. A value with no exact equivalent stops the task.
+  - Emptying or dropping a partition on the source is passed over and logged; the documents stay. Truncating or dropping the table, dropping a column, and exchanging a partition stop the task.
+  - Deletes are replicated unless the table sets `ignoreDeleteOps`. Set it for an archive.
+  - The first copy reads small batches in primary key order and resumes where it stopped. Keep the source's binlog for longer than the copy takes.
+  - Row counts, consistency checks and task progress do not cover this task type yet.
 - PostgreSQL: PostgreSQL incremental sync requires logical replication enabled with a replication slot.
 - Redis: Redis sync supports standalone, Sentinel and Cluster setups. Keyspace notifications are not a durable log, so a periodic full reconciliation pass is what makes the copy converge; Redis has no offset to resume from after an interruption.
 
