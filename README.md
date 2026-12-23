@@ -124,7 +124,7 @@ docker run -d -p 8080:8080 -e SYNC_ADMIN_PASSWORD='choose-one' -v sync-state:/mn
 
 The web UI is built in [sync-ui](https://github.com/retail-ai-inc/sync-ui) and downloaded from its releases. To update it, set the version and SHA-256 in `ui/version.env`.
 
-<img width="800" alt="sync-ui publishes a release; sync downloads the version named in ui/version.env and verifies its SHA-256" src="assets/readme/ui-release-flow.png" />
+<img width="800" alt="Before, git stored the UI. Now git stores only the UI version, and the image build downloads it." src="assets/readme/ui-release-flow.png" />
 
 **Access the Web UI**:
 - URL: [http://localhost:8080](http://localhost:8080)
