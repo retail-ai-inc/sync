@@ -529,7 +529,7 @@ func (r *Reader) OnDDL(header *replication.EventHeader, pos mysql.Position, e *r
 			r.tx = append(r.tx, &domain.Event{
 				NS:         domain.Namespace{DB: string(e.Schema)},
 				Op:         domain.OpSchema,
-				Payload:    statement{query: decision.query},
+				Payload:    statement{query: decision.query, alters: decision.alters},
 				Bytes:      len(decision.query),
 				SourceTime: at,
 			})

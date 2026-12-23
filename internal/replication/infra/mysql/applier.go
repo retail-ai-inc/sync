@@ -85,6 +85,14 @@ func (a *Applier) once(ctx context.Context, runs [][]*domain.Event, pos domain.P
 	}
 
 	trips := 0
+	change, already, err := a.beforeSchemaChange(ctx, runs)
+	if err != nil {
+		return false, trips, 0, err
+	}
+	if already {
+		runs = nil // only the position is left to record
+	}
+
 	tx, err := a.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return false, trips, 0, err
@@ -105,6 +113,9 @@ func (a *Applier) once(ctx context.Context, runs [][]*domain.Event, pos domain.P
 			}
 			trips++
 			if _, err := tx.ExecContext(ctx, stmt.query, stmt.args...); err != nil {
+				if change != nil && a.madeAfterAll(ctx, change, err) {
+					continue
+				}
 				return false, trips, 0, fmt.Errorf("%s: %w", stmt.query, err)
 			}
 		}

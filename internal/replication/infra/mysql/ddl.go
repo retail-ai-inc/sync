@@ -54,6 +54,8 @@ type ddlDecision struct {
 	// query is the statement rewritten with the target's names, set when the
 	// action is ddlApply.
 	query string
+	// alters names the target tables query is about, quoted.
+	alters []string
 	// reason explains a skip or a block, for the log and for the error an
 	// operator will read.
 	reason string
@@ -262,6 +264,7 @@ func (h *MyEventHandler) planDDL(defaultSchema, query string) ([]ddlDecision, er
 		}
 
 		replicated := false
+		var alters []string
 		elsewhere := ""
 		for _, ref := range refs {
 			// An unqualified name means the database the event was issued
@@ -279,6 +282,7 @@ func (h *MyEventHandler) planDDL(defaultSchema, query string) ([]ddlDecision, er
 				replicated = true
 				ref.Schema = model.NewCIStr(targetDBName)
 				ref.Name = model.NewCIStr(target)
+				alters = append(alters, quoteName(targetDBName)+"."+quoteName(target))
 			}
 		}
 		if !replicated {
@@ -309,7 +313,7 @@ func (h *MyEventHandler) planDDL(defaultSchema, query string) ([]ddlDecision, er
 		if err := stmt.Restore(ctx); err != nil {
 			return nil, fmt.Errorf("rewrite %q for the target: %w", query, err)
 		}
-		decisions = append(decisions, ddlDecision{action: ddlApply, query: sb.String()})
+		decisions = append(decisions, ddlDecision{action: ddlApply, query: sb.String(), alters: alters})
 	}
 	return decisions, nil
 }

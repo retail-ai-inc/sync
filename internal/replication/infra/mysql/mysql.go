@@ -743,6 +743,9 @@ func (h *MyEventHandler) targetsFor(sourceDB, sourceTable string) []string {
 type statement struct {
 	query string
 	args  []interface{}
+	// alters names the target tables a schema change is about, quoted. Empty for
+	// a change to rows.
+	alters []string
 }
 
 // buildStatement renders one row event, or reports nil when the event has
