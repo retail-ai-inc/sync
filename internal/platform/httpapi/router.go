@@ -81,6 +81,7 @@ func NewRouter() http.Handler {
 
 		r.Put("/settings", UpdateSettingsHandler)
 		r.Put("/settings/notifications", UpdateNotificationsHandler)
+		r.Post("/settings/notifications/test", SendTestNotificationHandler)
 		r.Put("/oauth/{provider}/config", identityhttp.UpdateOAuthConfigHandler)
 
 		r.Post("/sync", replicationhttp.SyncCreateHandler)

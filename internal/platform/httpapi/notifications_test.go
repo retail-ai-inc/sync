@@ -1,7 +1,9 @@
 package httpapi
 
 import (
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -94,5 +96,52 @@ func TestAnOlderConsoleLeavesTheBackupReportAlone(t *testing.T) {
 	}
 	if got, err := config.LoadNotifications(); err != nil || got.BackupReport {
 		t.Errorf("the report was not turned off: %+v, %v", got, err)
+	}
+}
+
+func TestATestMessageUsesTheStoredWebhookAndTheChannelSent(t *testing.T) {
+	admin, _ := withUsers(t)
+	status, posted := http.StatusOK, ""
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		posted = string(body)
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte("channel_not_found"))
+	}))
+	defer server.Close()
+	stored := config.Notifications{DailyReportTime: "00:05", BackupReportTime: "07:00",
+		SlackWebhookURL: server.URL + "/secret", SlackChannel: "#stored"}
+	if err := config.SaveNotifications(stored); err != nil {
+		t.Fatal(err)
+	}
+
+	const path, body = notificationsPath + "/test", `{"slackWebhookUrl":"` + httpx.RedactedPassword + `","slackChannel":"#typed"}`
+	if rec := call(t, http.MethodPost, path, body, admin); rec.Code != http.StatusOK || !strings.Contains(posted, "#typed") {
+		t.Errorf("POST = %d: %s, and Slack was sent %s", rec.Code, rec.Body, posted)
+	}
+	status = http.StatusNotFound
+	if rec := call(t, http.MethodPost, path, body, admin); rec.Code != http.StatusBadGateway ||
+		!strings.Contains(rec.Body.String(), "channel_not_found") || strings.Contains(rec.Body.String(), "secret") {
+		t.Errorf("for a message Slack refused, POST = %d: %s", rec.Code, rec.Body)
+	}
+	if got, err := config.LoadNotifications(); err != nil || got != stored {
+		t.Errorf("the test changed the settings to %+v, %v", got, err)
+	}
+}
+
+func TestATestMessageThatCannotBeSentIsRefused(t *testing.T) {
+	admin, _ := withUsers(t)
+	for name, body := range map[string]string{
+		"no webhook":     `{}`,
+		"nothing stored": `{"slackWebhookUrl":"` + httpx.RedactedPassword + `"}`,
+		"plain http":     `{"slackWebhookUrl":"http://hooks.example.com/x"}`,
+		"channel":        `{"slackWebhookUrl":"https://hooks.example.com/x","slackChannel":"a b"}`,
+		"not JSON":       `nope`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if rec := call(t, http.MethodPost, notificationsPath+"/test", body, admin); rec.Code != http.StatusBadRequest {
+				t.Errorf("POST = %d: %s", rec.Code, rec.Body)
+			}
+		})
 	}
 }

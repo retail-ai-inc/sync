@@ -80,6 +80,7 @@ var adminRoutes = []struct{ method, path string }{
 	{http.MethodPut, "/updateAdminPassword"},
 	{http.MethodPut, "/settings"},
 	{http.MethodPut, "/settings/notifications"},
+	{http.MethodPost, "/settings/notifications/test"},
 	{http.MethodPut, "/oauth/google/config"},
 	{http.MethodPost, "/test-connection"},
 	{http.MethodPost, "/tables/schema"},

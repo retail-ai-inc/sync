@@ -49,6 +49,7 @@ func TestRouterRegistersEveryEndpoint(t *testing.T) {
 		"GET /oauth/{provider}/config",
 		"GET /sync",
 		"GET /sync/{id}/position",
+		"POST /settings/notifications/test",
 		"POST /sync/{id}/promotion",
 		"DELETE /sync/{id}/promotion",
 		"GET /sync/{id}/rowcounts",

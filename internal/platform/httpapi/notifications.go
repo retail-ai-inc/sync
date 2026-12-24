@@ -1,14 +1,19 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/url"
 	"regexp"
 	"strings"
+	"time"
+
+	"github.com/sirupsen/logrus"
 
 	"github.com/retail-ai-inc/sync/internal/platform/config"
 	"github.com/retail-ai-inc/sync/internal/platform/httpx"
+	"github.com/retail-ai-inc/sync/internal/platform/slack"
 )
 
 // The notification settings.
@@ -109,19 +114,15 @@ func UpdateNotificationsHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if wanted.SlackChannel != "" && !slackChannel.MatchString(wanted.SlackChannel) {
-		refuseNotifications(w, http.StatusBadRequest, "the channel is not a Slack channel name or ID")
+	if wanted.SlackWebhookURL == httpx.RedactedPassword {
+		wanted.SlackWebhookURL = stored.SlackWebhookURL
+	} else if problem := webhookProblem(wanted.SlackWebhookURL); problem != "" {
+		refuseNotifications(w, http.StatusBadRequest, problem)
 		return
 	}
-	switch wanted.SlackWebhookURL {
-	case "":
-	case httpx.RedactedPassword:
-		wanted.SlackWebhookURL = stored.SlackWebhookURL
-	default:
-		if !isWebhook(wanted.SlackWebhookURL) {
-			refuseNotifications(w, http.StatusBadRequest, "the webhook is not an https URL")
-			return
-		}
+	if problem := channelProblem(wanted.SlackChannel); problem != "" {
+		refuseNotifications(w, http.StatusBadRequest, problem)
+		return
 	}
 
 	if err := config.SaveNotifications(wanted); err != nil {
@@ -131,6 +132,71 @@ func UpdateNotificationsHandler(w http.ResponseWriter, r *http.Request) {
 	writeStatus(w, http.StatusOK, map[string]interface{}{
 		"success": true, "data": notificationsBodyOf(wanted),
 	})
+}
+
+// SendTestNotificationHandler POST /api/settings/notifications/test
+//
+// It sends one message with the webhook and the channel in the request, so that
+// they can be tried before they are saved. The mask stands for the stored webhook.
+func SendTestNotificationHandler(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		SlackWebhookURL string `json:"slackWebhookUrl"`
+		SlackChannel    string `json:"slackChannel"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		refuseNotifications(w, http.StatusBadRequest, "the body is not a webhook and a channel")
+		return
+	}
+	webhook, channel := strings.TrimSpace(body.SlackWebhookURL), strings.TrimSpace(body.SlackChannel)
+	if webhook == httpx.RedactedPassword {
+		stored, err := config.LoadNotifications()
+		if err != nil {
+			refuseNotifications(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		webhook = stored.SlackWebhookURL
+	} else if problem := webhookProblem(webhook); problem != "" {
+		refuseNotifications(w, http.StatusBadRequest, problem)
+		return
+	}
+	if webhook == "" {
+		refuseNotifications(w, http.StatusBadRequest, "there is no webhook to send to")
+		return
+	}
+	if problem := channelProblem(channel); problem != "" {
+		refuseNotifications(w, http.StatusBadRequest, problem)
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), testMessageTimeout)
+	defer cancel()
+	err := slack.NewSlackNotifier(webhook, channel, logrus.StandardLogger()).SendNotification(ctx,
+		"Sync can post to this channel.", &slack.SlackNotificationOptions{
+			AlertType: slack.SlackAlertGood,
+			Title:     "✅ Test message",
+		})
+	if err != nil {
+		refuseNotifications(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeStatus(w, http.StatusOK, map[string]interface{}{"success": true})
+}
+
+// testMessageTimeout is short because somebody is waiting for the answer.
+const testMessageTimeout = 10 * time.Second
+
+func webhookProblem(webhook string) string {
+	if webhook != "" && !isWebhook(webhook) {
+		return "the webhook is not an https URL"
+	}
+	return ""
+}
+
+func channelProblem(channel string) string {
+	if channel != "" && !slackChannel.MatchString(channel) {
+		return "the channel is not a Slack channel name or ID"
+	}
+	return ""
 }
 
 // slackChannel is a name, with or without its sigil, or an ID.
