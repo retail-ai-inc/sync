@@ -16,7 +16,9 @@ func RedactURL(raw string) string {
 			return "********"
 		}
 		if u.User != nil {
-			u.User = url.UserPassword(u.User.Username(), "********")
+			if _, hasPassword := u.User.Password(); hasPassword {
+				u.User = url.UserPassword(u.User.Username(), "********")
+			}
 		}
 		query, err := url.ParseQuery(u.RawQuery)
 		if err != nil {
@@ -66,6 +68,9 @@ func RestoreRedactedURL(incoming, stored string) string {
 			if password, _ := next.User.Password(); password == "********" {
 				if password, ok := old.User.Password(); ok {
 					next.User = url.UserPassword(next.User.Username(), password)
+				} else {
+					// Recover masks emitted by older versions for passwordless URLs.
+					next.User = url.User(next.User.Username())
 				}
 			}
 		}

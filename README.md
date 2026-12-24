@@ -192,7 +192,10 @@ are stored in the control database and survive restarts.
 With `SYNC_CONFIG_KEY` configured, backup passwords, connection URLs and service
 account credentials are encrypted in the configuration store. Existing backup
 records are migrated on first open after an upgrade. Keep that key available
-for scheduled backups; encrypted records are rejected when it is missing.
+for scheduled backups; jobs with unreadable credentials are skipped and logged
+individually, while healthy jobs continue. The backup list keeps affected jobs
+visible with a `configurationError` and omits their credential containers so
+operators can repair them.
 Migration protects the live records, but old database pages, snapshots and copies
 may still hold earlier plaintext credentials. Retire those copies and rotate
 credentials that may have been exposed.

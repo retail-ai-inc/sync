@@ -114,7 +114,7 @@ func (s *scheduler) tick(ctx context.Context) {
 		}
 		config, err := job.Config()
 		if err != nil {
-			s.log.Errorf("[Backup] Job %d has a configuration that will not parse, so "+
+			s.log.Errorf("[Backup] Job %d has an unusable configuration, so "+
 				"it has NO SCHEDULED BACKUP: %v", job.ID(), err)
 			continue
 		}

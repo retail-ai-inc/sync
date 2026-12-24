@@ -1,9 +1,42 @@
 package dsn
 
 import (
+	"net/url"
 	"strings"
 	"testing"
 )
+
+func TestURLPasswordPresenceSurvivesRedactionAndHostEdit(t *testing.T) {
+	for _, credential := range []string{"user", "user:", "user:secret"} {
+		t.Run(credential, func(t *testing.T) {
+			original := "mongodb://" + credential + "@h1/db"
+			before, err := url.Parse(original)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want, present := before.User.Password()
+			redacted, err := url.Parse(RedactURL(original))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, hasPassword := redacted.User.Password(); hasPassword != present {
+				t.Fatal("redaction changed password presence")
+			}
+			redacted.Host = "h2"
+			edited, err := url.Parse(RestoreRedactedURL(redacted.String(), original))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, hasPassword := edited.User.Password(); got != want || hasPassword != present || edited.Host != "h2" {
+				t.Fatal("host edit changed credentials")
+			}
+		})
+	}
+	// Existing edit forms may still carry the mask invented by older versions.
+	if got := RestoreRedactedURL("mongodb://user:********@h2/db", "mongodb://user@h1/db"); got != "mongodb://user@h2/db" {
+		t.Fatalf("legacy mask became a password: %s", got)
+	}
+}
 
 func TestConnectionCredentialsAreRedacted(t *testing.T) {
 	for _, raw := range []string{

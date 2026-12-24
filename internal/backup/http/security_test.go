@@ -73,7 +73,63 @@ func TestBackupCredentialsProtectedThroughCreateListAndEdit(t *testing.T) {
 		t.Fatal("editing redacted configuration lost credentials")
 	}
 	secret.Default = nil
-	if _, err := backupapp.ListJobs(); err == nil {
-		t.Fatal("encrypted job accepted without a key")
+	unreadable, err := backupapp.ListJobs()
+	if err != nil || len(unreadable) != 1 {
+		t.Fatalf("unreadable job disappeared: %v", err)
+	}
+	if unreadable[0].ConfigurationError == "" || unreadable[0].Config.Database != nil || unreadable[0].Config.Destination != nil {
+		t.Fatal("unreadable credentials were not reported and withheld")
+	}
+}
+
+func TestBackupListKeepsUnreadableJobsVisibleWithoutExposingCredentials(t *testing.T) {
+	db := useTempTaskDB(t)
+	previous := secret.Default
+	secret.Default = nil
+	t.Cleanup(func() { secret.Default = previous })
+	for _, raw := range []string{
+		`{"name":"healthy","sourceType":"mysql","database":{"password":"healthy-secret"}}`,
+		`{"name":"broken","sourceType":"mysql","database":{"password":"enc:v1:AAAA","url":"unavailable-url"},"destination":{"serviceAccount":"private-account"}}`,
+	} {
+		if _, err := db.Exec("INSERT INTO backup_tasks (enable, config_json) VALUES (1, ?)", raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rec := httptest.NewRecorder()
+	BackupListHandler(rec, httptest.NewRequest("GET", "/backup", nil))
+	if rec.Code != 200 {
+		t.Fatalf("list status %d", rec.Code)
+	}
+	for _, sensitive := range []string{"healthy-secret", "unavailable-url", "private-account", "enc:v1:"} {
+		if strings.Contains(rec.Body.String(), sensitive) {
+			t.Fatalf("list leaked %s", sensitive)
+		}
+	}
+	var response struct {
+		Data []struct {
+			Name                  string
+			ConfigurationError    string
+			Database, Destination map[string]interface{}
+		}
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if len(response.Data) != 2 {
+		t.Fatal("jobs disappeared from list")
+	}
+	found := false
+	for _, job := range response.Data {
+		if job.Name == "broken" {
+			found = true
+			if job.ConfigurationError == "" || job.Database != nil || job.Destination != nil {
+				t.Fatal("broken job lacks a safe repair indication")
+			}
+		} else if job.ConfigurationError != "" {
+			t.Fatal("healthy job marked unreadable")
+		}
+	}
+	if !found {
+		t.Fatal("broken job lost its name")
 	}
 }

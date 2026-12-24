@@ -68,34 +68,9 @@ func OpenSQLiteDB() (*sql.DB, error) {
 		}
 	}
 
-	// Whether the file was already there decides whether this is a first run or
-	// a misconfiguration, and the two are otherwise indistinguishable: both
-	// start the process with an empty task list.
-	_, statErr := os.Stat(dbPath)
-	fresh := os.IsNotExist(statErr)
-
-	dir := filepath.Dir(dbPath)
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return nil, fmt.Errorf("failed to create database directory: %v", err)
-	}
-
-	// Create privately before SQLite opens the file, and repair older permissions.
-	file, err := os.OpenFile(dbPath, os.O_CREATE|os.O_RDWR, 0600)
-	if err != nil {
-		return nil, fmt.Errorf("open private control database: %w", err)
-	}
-	err = file.Chmod(0600)
-	closeErr := file.Close()
+	fresh, err := preparePrivateDatabase(dbPath)
 	if err != nil {
 		return nil, err
-	}
-	if closeErr != nil {
-		return nil, closeErr
-	}
-	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
-		if err := os.Chmod(dbPath+suffix, 0600); err != nil && !os.IsNotExist(err) {
-			return nil, err
-		}
 	}
 
 	// Use advanced connection string with important parameters to handle locking issues
@@ -147,4 +122,44 @@ func OpenSQLiteDB() (*sql.DB, error) {
 	}
 
 	return db, nil
+}
+
+// Serialise file preparation so a first creator closes its descriptor before
+// another caller can open an SQLite connection to the new file.
+var prepareMu sync.Mutex
+
+// Never open and close an existing database outside SQLite: close() would
+// release POSIX locks held by other SQLite connections in this process.
+func preparePrivateDatabase(path string) (bool, error) {
+	prepareMu.Lock()
+	defer prepareMu.Unlock()
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return false, fmt.Errorf("failed to create database directory: %w", err)
+	}
+	fresh := false
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+	switch {
+	case err == nil:
+		fresh = true
+		err = file.Close()
+	case os.IsExist(err):
+		info, statErr := os.Stat(path)
+		switch {
+		case statErr != nil:
+			err = statErr
+		case !info.Mode().IsRegular():
+			err = fmt.Errorf("control database path is not a regular file")
+		default:
+			err = os.Chmod(path, 0600)
+		}
+	}
+	if err != nil {
+		return false, fmt.Errorf("prepare private control database: %w", err)
+	}
+	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+		if err := os.Chmod(path+suffix, 0600); err != nil && !os.IsNotExist(err) {
+			return false, err
+		}
+	}
+	return fresh, nil
 }

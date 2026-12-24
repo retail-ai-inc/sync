@@ -20,28 +20,30 @@ func GetUserByUsername(username string) (map[string]interface{}, error) {
 	defer db.Close()
 
 	row := db.QueryRow(`
-SELECT id, username, password, name, avatar, userId, email, access, status, session_version
+SELECT id, username, password, name, avatar, userId, email, access, status, session_version, activation_pending
 FROM users
 WHERE username = ?`, username)
 
 	var id int
 	var sessionVersion int64
+	var activationPending bool
 	var password, name, access string
 	var avatar, userId, email sql.NullString // Use sql.NullString for fields that can be NULL
 	var status sql.NullString                // Status can be NULL
 
-	err = row.Scan(&id, &username, &password, &name, &avatar, &userId, &email, &access, &status, &sessionVersion)
+	err = row.Scan(&id, &username, &password, &name, &avatar, &userId, &email, &access, &status, &sessionVersion, &activationPending)
 	if err != nil {
 		return nil, err
 	}
 
 	user := map[string]interface{}{
-		"sessionVersion": sessionVersion,
-		"id":             id,
-		"username":       username,
-		"password":       password,
-		"name":           name,
-		"access":         access,
+		"sessionVersion":    sessionVersion,
+		"activationPending": activationPending,
+		"id":                id,
+		"username":          username,
+		"password":          password,
+		"name":              name,
+		"access":            access,
 	}
 
 	if avatar.Valid {
@@ -208,8 +210,8 @@ func SaveGoogleUser(email, name string) (string, string, error) {
 
 		// Use email as username
 		_, err = db.Exec(`
-			INSERT INTO users (username, password, name, avatar, email, userId, access, status)
-			VALUES (?, ?, ?, ?, ?, ?, ?, 'inactive')`,
+			INSERT INTO users (username, password, name, avatar, email, userId, access, status, activation_pending)
+			VALUES (?, ?, ?, ?, ?, ?, ?, 'inactive', 1)`,
 			username,
 			randomPassword,
 			name,

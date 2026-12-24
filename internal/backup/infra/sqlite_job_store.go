@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"github.com/retail-ai-inc/sync/internal/platform/secret"
 
 	"github.com/retail-ai-inc/sync/internal/backup/domain"
@@ -38,6 +39,10 @@ func (f *Fault) Error() string { return f.Stage + ": " + f.Err.Error() }
 func (f *Fault) Unwrap() error { return f.Err }
 
 func faultAt(stage string, err error) *Fault { return &Fault{Stage: stage, Err: err} }
+
+// ErrUnreadableCredentials allows an operator to replace credentials that can
+// no longer be decrypted, while every credential-consuming caller fails closed.
+var ErrUnreadableCredentials = errors.New("stored backup credentials cannot be decrypted")
 
 // ErrNoSuchJob means the id names no row. The endpoints answer with a 200 and
 // success:false rather than a 404.
@@ -84,11 +89,12 @@ ORDER BY id ASC
 			&outcome.At, &outcome.Status, &outcome.Message); err != nil {
 			return nil, faultAt(StageScan, err)
 		}
-		cfgJSON, err = secret.OpenBackupConfig(cfgJSON)
-		if err != nil {
-			return nil, faultAt(StageScan, err)
+		opened, configErr := secret.OpenBackupConfig(cfgJSON)
+		if configErr == nil {
+			cfgJSON = opened
 		}
 		job := domain.NewBackupJob(id, enableInt, lastUpdate, lastBackup, nextBackup, cfgJSON)
+		job.SetConfigurationError(configErr)
 		job.SetLastRun(outcome)
 		jobs = append(jobs, job)
 	}
@@ -137,11 +143,13 @@ func ReadJobRow(id string) (configJSON string, enable int, err error) {
 		Scan(&configJSON, &enable); err != nil {
 		return "", 0, faultAt(StageFetchConfig, err)
 	}
-	configJSON, err = secret.OpenBackupConfig(configJSON)
+	opened, err := secret.OpenBackupConfig(configJSON)
 	if err != nil {
-		return "", 0, faultAt(StageFetchConfig, err)
+		// Metadata may still be used for an explicit credential replacement. All
+		// callers must handle the error before using any stored credentials.
+		return configJSON, enable, faultAt(StageFetchConfig, fmt.Errorf("%w: %v", ErrUnreadableCredentials, err))
 	}
-	return configJSON, enable, nil
+	return opened, enable, nil
 }
 
 // UpdateJob replaces a job's configuration. It reports ErrNoSuchJob when the id

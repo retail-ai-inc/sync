@@ -148,7 +148,7 @@ func TestAFirstGoogleSignInRequiresAdminActivation(t *testing.T) {
 	storeGoogleConfig(t, completeGoogleConfig)
 	googleKnows(t, "a@x.test", "A")
 	authority, token, msg := GoogleLogin("a-code")
-	if msg != msgAccountInactive || authority != "" || token != "" {
+	if msg != msgAccountPending || authority != "" || token != "" {
 		t.Fatal("unapproved Google user signed in")
 	}
 	user, err := infraGetUserByUsername("a@x.test")
@@ -161,6 +161,11 @@ func TestAFirstGoogleSignInRequiresAdminActivation(t *testing.T) {
 	if countUsers(t) != 1 {
 		t.Fatal("pending account missing")
 	}
+	// A repeat sign-in is still pending, rather than misreported as deactivated.
+	if access, token, msg := GoogleLogin("a-code"); msg != msgAccountPending || access != "" || token != "" {
+		t.Fatal("repeat pending sign-in had the wrong outcome")
+	}
+
 	if _, rejection, err := ChangeUserAccess(user["userId"].(string), "", domain.StatusActive); err != nil || rejection != "" {
 		t.Fatalf("approve: %v %v", rejection, err)
 	}
@@ -175,6 +180,15 @@ func TestAFirstGoogleSignInRequiresAdminActivation(t *testing.T) {
 	if err := db.QueryRow("SELECT COUNT(*) FROM users").Scan(&n); err != nil || n != 1 {
 		t.Fatal("login duplicated the account")
 	}
+	// After activation, an explicit administrator deactivation must use the
+	// deactivated message, not retain the pending-activation label.
+	if _, rejection, err := ChangeUserAccess(user["userId"].(string), "", domain.StatusInactive); err != nil || rejection != "" {
+		t.Fatalf("deactivate: %v %v", rejection, err)
+	}
+	if access, token, msg := GoogleLogin("a-code"); msg != msgAccountInactive || access != "" || token != "" {
+		t.Fatal("deactivated account was misreported or signed in")
+	}
+
 }
 
 // Signing in as a new guest instead of the account the email belongs to strands its owner at the wrong access.

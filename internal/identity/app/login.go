@@ -137,6 +137,7 @@ const (
 	msgUserInfoRequest = "Failed to get Google user information"
 	msgUserInfoDecode  = "Failed to parse Google user information"
 	msgVerifyAccount   = "Failed to verify user account status"
+	msgAccountPending  = "Your account is awaiting administrator activation. Please contact your system administrator."
 	msgAccountInactive = "Your account has been deactivated. Please contact your system administrator for assistance."
 	msgSaveUserPrefix  = "Failed to save user information: "
 )
@@ -198,6 +199,9 @@ func GoogleLogin(code string) (authority, token, errorMessage string) {
 	user, err := infra.GetUserByUsername(username)
 	if err != nil {
 		return "", "", msgVerifyAccount
+	}
+	if pending, _ := user["activationPending"].(bool); pending {
+		return "", "", msgAccountPending
 	}
 	if status, ok := user["status"].(string); ok && domain.IsDeactivated(status) {
 		return "", "", msgAccountInactive
