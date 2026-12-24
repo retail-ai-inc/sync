@@ -9,10 +9,12 @@ url="https://github.com/retail-ai-inc/sync-ui/releases/download/$UI_VERSION/dist
 work=$(mktemp -d)
 # Puts the previous UI back if the script ends before the new one is in place.
 cleanup() {
-	rm -rf "$work" dist.new
+	# A second Ctrl-C must not stop this half way.
+	trap '' HUP INT TERM
 	if [ ! -e dist ] && [ -d dist.old ]; then
 		mv dist.old dist
 	fi
+	rm -rf "$work" dist.new
 }
 trap cleanup EXIT
 # Some shells skip the EXIT trap when a signal ends them.
