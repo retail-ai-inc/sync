@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -92,9 +91,9 @@ func sendReportWhenDue(ctx context.Context, now time.Time, log *logrus.Logger) {
 		return
 	}
 
-	message, alert, err := backupReport(at)
+	title, message, alert, err := backupReport(at)
 	if err != nil {
-		message = fmt.Sprintf("⚠️ Backup Report\nThe backup history could not be read: %v", err)
+		title, message = "⚠️ Backup report", fmt.Sprintf("The backup history could not be read: %v", err)
 		alert = slack.SlackAlertWarning
 	}
 	if message == "" {
@@ -104,7 +103,7 @@ func sendReportWhenDue(ctx context.Context, now time.Time, log *logrus.Logger) {
 	defer cancel()
 	if err := notifier.SendNotification(ctx, message, &slack.SlackNotificationOptions{
 		AlertType: alert,
-		Trigger:   "daily-backup-report",
+		Title:     title,
 	}); err != nil {
 		log.Warnf("[Backup] Failed to send the backup report to Slack: %v", err)
 		return
@@ -123,21 +122,21 @@ func lastReportTime(now time.Time, hour, minute int) time.Time {
 	return at
 }
 
-// backupReport describes the day that ended at a time. It is empty when there
-// is no job and nothing ran.
-func backupReport(at time.Time) (string, slack.SlackAlertType, error) {
+// backupReport answers the title and the text of the message on the day that
+// ended at a time. They are empty when there is no job and nothing ran.
+func backupReport(at time.Time) (title, text string, alert slack.SlackAlertType, err error) {
 	from := at.Add(-reportWindow)
 	jobs, err := infra.ListJobs()
 	if err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
 	// A run that began before the window may have ended in it.
 	runs, err := infra.RunsStartedSince(from.Add(-runTimeout))
 	if err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
 	if len(jobs) == 0 && len(runs) == 0 {
-		return "", "", nil
+		return "", "", "", nil
 	}
 
 	names := map[int]string{}
@@ -151,9 +150,9 @@ func backupReport(at time.Time) (string, slack.SlackAlertType, error) {
 		if len(times) == 0 {
 			continue
 		}
-		line := fmt.Sprintf("• %s, due at %s", names[job.ID()], clockTimes(times))
+		line := fmt.Sprintf("❌ %s %s: did not run", names[job.ID()], clockTimes(times))
 		if err != nil {
-			line += ": its configuration cannot be read"
+			line += ", its configuration cannot be read"
 		}
 		missed = append(missed, line)
 	}
@@ -168,14 +167,14 @@ func backupReport(at time.Time) (string, slack.SlackAlertType, error) {
 	var order []int
 	completed, total := map[int][]domain.RunRecord{}, 0
 	for _, run := range runs {
-		line := fmt.Sprintf("• %s, %s", name(run.BackupID), clock(run.StartedAt))
+		line := fmt.Sprintf("%s %s: ", name(run.BackupID), clock(run.StartedAt))
 		switch {
 		case run.StartedAt.After(at):
 		case run.FinishedAt.IsZero() || run.FinishedAt.After(at):
 			if at.Sub(run.StartedAt) > runTimeout {
-				unfinished = append(unfinished, line)
+				unfinished = append(unfinished, "❌ "+line+"did not finish")
 			} else {
-				running = append(running, line)
+				running = append(running, "⏳ "+line+"still running")
 			}
 		case !run.FinishedAt.After(from):
 		case run.Status == domain.RunCompleted:
@@ -185,7 +184,7 @@ func backupReport(at time.Time) (string, slack.SlackAlertType, error) {
 			completed[run.BackupID] = append(completed[run.BackupID], run)
 			total++
 		default:
-			failed = append(failed, line+": "+reason(run.Message))
+			failed = append(failed, "❌ "+line+reason(run.Message))
 		}
 	}
 	var done []string
@@ -193,12 +192,13 @@ func backupReport(at time.Time) (string, slack.SlackAlertType, error) {
 		done = append(done, completedLines(name(id), completed[id])...)
 	}
 
-	status, alert := "✅", slack.SlackAlertGood
+	title, alert = "✅", slack.SlackAlertGood
 	if len(failed)+len(missed)+len(unfinished) > 0 {
-		status, alert = "⚠️", slack.SlackAlertWarning
+		title, alert = "⚠️", slack.SlackAlertWarning
 	}
-	sections := []string{fmt.Sprintf("%s Backup Report\n%s to %s (JST)", status,
-		from.In(japan).Format("2006-01-02 15:04"), at.In(japan).Format("2006-01-02 15:04"))}
+	title += " Backup report · " + at.In(japan).Format("Jan 2")
+
+	var totals, lists []string
 	for _, list := range []struct {
 		title string
 		count int
@@ -211,14 +211,14 @@ func backupReport(at time.Time) (string, slack.SlackAlertType, error) {
 		{"Completed", total, done},
 	} {
 		if list.count > 0 {
-			sections = append(sections, fmt.Sprintf("%s: %d\n%s", list.title, list.count,
-				slack.FirstLines(list.lines, reportLines)))
+			totals = append(totals, fmt.Sprintf("%s: %d", list.title, list.count))
+			lists = append(lists, slack.FirstLines(list.lines, reportLines))
 		}
 	}
-	if len(sections) == 1 {
-		sections = append(sections, "No backup was due.")
+	if len(totals) == 0 {
+		return title, "No backup was due.", alert, nil
 	}
-	return strings.Join(sections, "\n\n"), alert, nil
+	return title, strings.Join(totals, " · ") + "\n" + strings.Join(lists, "\n"), alert, nil
 }
 
 // missedTimes are the times in the window at which a job was due and no run of
@@ -271,32 +271,34 @@ func missedTimes(job domain.BackupJob, jobConfig domain.Config, runs []domain.Ru
 func completedLines(name string, runs []domain.RunRecord) []string {
 	if len(runs) > separateRuns {
 		last := runs[len(runs)-1]
-		return []string{fmt.Sprintf("• %s, %d runs, the last at %s: %s",
+		return []string{fmt.Sprintf("✅ %s, %d runs, the last at %s: %s",
 			name, len(runs), clock(last.StartedAt), contents(last))}
 	}
 	lines := make([]string, 0, len(runs))
 	for _, run := range runs {
-		lines = append(lines, fmt.Sprintf("• %s, %s: %s", name, clock(run.StartedAt), contents(run)))
+		lines = append(lines, fmt.Sprintf("✅ %s %s: %s", name, clock(run.StartedAt), contents(run)))
 	}
 	return lines
 }
 
 func contents(run domain.RunRecord) string {
 	size := slack.FormatFileSize(run.Bytes)
-	took := run.FinishedAt.Sub(run.StartedAt).Round(time.Second)
 	if len(run.Tables) == 0 {
-		return fmt.Sprintf("%s in %s, rows not counted", size, took)
+		return size + ", rows not counted"
 	}
 	var total int64
 	tables := make([]string, 0, len(run.Tables))
 	for _, table := range run.Tables {
 		total += table.Rows
-		tables = append(tables, fmt.Sprintf("%s %s", table.Table, thousands(table.Rows)))
+		tables = append(tables, fmt.Sprintf("%s %s", table.Table, slack.FormatCount(table.Rows)))
 	}
 	if extra := len(tables) - reportTables; extra > 0 {
 		tables = append(tables[:reportTables], fmt.Sprintf("and %d more", extra))
 	}
-	return fmt.Sprintf("%s rows, %s in %s (%s)", thousands(total), size, took, strings.Join(tables, ", "))
+	if len(tables) == 1 {
+		return fmt.Sprintf("%s rows, %s", slack.FormatCount(total), size)
+	}
+	return fmt.Sprintf("%s rows, %s (%s)", slack.FormatCount(total), size, strings.Join(tables, ", "))
 }
 
 func clock(at time.Time) string { return at.In(japan).Format("15:04") }
@@ -312,14 +314,6 @@ func clockTimes(times []time.Time) string {
 		words = append(words, clock(at))
 	}
 	return strings.Join(words, ", ")
-}
-
-func thousands(n int64) string {
-	digits := strconv.FormatInt(n, 10)
-	for i := len(digits) - 3; i > 0; i -= 3 {
-		digits = digits[:i] + "," + digits[i:]
-	}
-	return digits
 }
 
 // credentials is the user and password part of a URL or of a MySQL address.

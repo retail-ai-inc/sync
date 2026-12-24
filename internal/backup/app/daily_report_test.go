@@ -53,11 +53,11 @@ func ran(t *testing.T, id int64, start, status, message string, tables ...domain
 
 func reportAt(t *testing.T, at string) (string, slack.SlackAlertType) {
 	t.Helper()
-	message, alert, err := backupReport(tokyo(at))
+	title, text, alert, err := backupReport(tokyo(at))
 	if err != nil {
 		t.Fatal(err)
 	}
-	return message, alert
+	return strings.TrimSpace(title + "\n" + text), alert
 }
 
 func TestTheReportCoversTheWholeNight(t *testing.T) {
@@ -80,24 +80,14 @@ func TestTheReportCoversTheWholeNight(t *testing.T) {
 	ran(t, 99, "2026-12-23 12:00", domain.RunCompleted, "")
 
 	got, alert := reportAt(t, "2026-12-24 07:00")
-	want := `⚠️ Backup Report
-2026-12-23 07:00 to 2026-12-24 07:00 (JST)
-
-Failed: 1
-• users, 02:00: mongoexport failed: mongodb://***@db:27017 refused
-
-Did not run: 1
-• stock, due at 03:00
-
-Did not finish: 1
-• logs, 04:00
-
-Still running: 1
-• events, 06:00
-
-Completed: 2
-• Backup Task 99 (deleted), 12:00: 2.0 KB in 1m0s, rows not counted
-• orders, 01:00: 1,234,567 rows, 2.0 KB in 1m0s (orders 1,234,567, items 0)`
+	want := `⚠️ Backup report · Dec 24
+Failed: 1 · Did not run: 1 · Did not finish: 1 · Still running: 1 · Completed: 2
+❌ users 02:00: mongoexport failed: mongodb://***@db:27017 refused
+❌ stock 03:00: did not run
+❌ logs 04:00: did not finish
+⏳ events 06:00: still running
+✅ Backup Task 99 (deleted) 12:00: 2.0 KB, rows not counted
+✅ orders 01:00: 1,234,567 rows, 2.0 KB (orders 1,234,567, items 0)`
 	if got != want {
 		t.Errorf("the report is\n%s\n\nwant\n%s", got, want)
 	}
@@ -114,7 +104,7 @@ func TestEachTimeOfAJobIsChecked(t *testing.T) {
 	ran(t, id, "2026-12-24 03:00", domain.RunCompleted, "")
 
 	got, _ := reportAt(t, "2026-12-24 07:00")
-	if !strings.Contains(got, "Did not run: 1\n• orders, due at 02:00\n") {
+	if !strings.Contains(got, "\n❌ orders 02:00: did not run\n") {
 		t.Errorf("a run missed between two others is not reported:\n%s", got)
 	}
 
@@ -122,7 +112,7 @@ func TestEachTimeOfAJobIsChecked(t *testing.T) {
 	if _, err := db.Exec(`UPDATE backup_tasks SET last_update_time = '2026-12-23 17:30:00'`); err != nil {
 		t.Fatal(err)
 	}
-	if got, alert := reportAt(t, "2026-12-24 07:00"); strings.Contains(got, "Did not run") || alert != slack.SlackAlertGood {
+	if got, alert := reportAt(t, "2026-12-24 07:00"); strings.Contains(got, "id not run") || alert != slack.SlackAlertGood {
 		t.Errorf("a time from before the job was changed is reported:\n%s", got)
 	}
 }
@@ -135,7 +125,7 @@ func TestAJobThatRunsAllDayTakesOneLine(t *testing.T) {
 		ran(t, id, start.Format("2006-01-02 15:04"), domain.RunCompleted, "", domain.TableRows{Table: "orders", Rows: 5})
 	}
 	got, alert := reportAt(t, "2026-12-24 07:00")
-	if !strings.Contains(got, "Completed: 23\n• orders, 23 runs, the last at 06:00: 5 rows") || strings.Count(got, "•") != 1 {
+	if !strings.Contains(got, "Completed: 23\n✅ orders, 23 runs, the last at 06:00: 5 rows, 2.0 KB") || strings.Count(got, "\n") != 2 {
 		t.Errorf("the report is\n%s", got)
 	}
 	if alert != slack.SlackAlertGood {
@@ -193,7 +183,7 @@ func TestTheReportIsSentOnceAtItsTime(t *testing.T) {
 	}
 	at("07:01")
 	at("07:02")
-	if len(sent) != 1 || !strings.Contains(sent[0], "Backup Report") {
+	if len(sent) != 1 || !strings.Contains(sent[0], "Backup report") {
 		t.Errorf("sent %d reports, want one: %q", len(sent), sent)
 	}
 }

@@ -44,6 +44,14 @@ func TestFormatFileSize(t *testing.T) {
 	}
 }
 
+func TestFormatCount(t *testing.T) {
+	for n, want := range map[int64]string{0: "0", 999: "999", 1000: "1,000", 1234567: "1,234,567"} {
+		if got := FormatCount(n); got != want {
+			t.Errorf("FormatCount(%d) = %q, want %q", n, got, want)
+		}
+	}
+}
+
 // A negative size is smaller than the unit, so it is reported in bytes rather
 // than rejected.
 func TestFormatFileSizeOnANegativeSize(t *testing.T) {

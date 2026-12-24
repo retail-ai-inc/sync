@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -30,6 +31,8 @@ const (
 )
 
 type SlackNotificationOptions struct {
+	// Title is shown in bold above the message.
+	Title       string
 	AlertType   SlackAlertType
 	BranchName  string
 	Trigger     string
@@ -98,6 +101,10 @@ func (s *SlackNotifier) SendNotification(ctx context.Context, message string, op
 		"text":  slackText.Replace(message),
 		// What a phone notification shows.
 		"fallback": message,
+	}
+	if opts.Title != "" {
+		attachment["title"] = slackText.Replace(opts.Title)
+		attachment["fallback"] = opts.Title + "\n" + message
 	}
 	var fields []map[string]interface{}
 	for name, value := range opts.ExtraFields {
@@ -225,6 +232,15 @@ func FirstLines(lines []string, limit int) string {
 		lines = append(lines[:limit:limit], fmt.Sprintf("… and %d more", extra))
 	}
 	return strings.Join(lines, "\n")
+}
+
+// FormatCount writes a number with a comma between each three digits.
+func FormatCount(n int64) string {
+	digits := strconv.FormatInt(n, 10)
+	for i := len(digits) - 3; i > 0; i -= 3 {
+		digits = digits[:i] + "," + digits[i:]
+	}
+	return digits
 }
 
 // FormatFileSize writes a number of bytes for a person to read.

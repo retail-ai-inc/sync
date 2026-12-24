@@ -122,16 +122,17 @@ func TestTheDailyReportIsOneMessage(t *testing.T) {
 	seedGlobalConfig(t, url, "")
 
 	SendDailyReport(context.Background(), reportedDay, []DailyCount{
-		dailyCount("users", 5, 5), dailyCount("broken", 5, -1), dailyCount("orders", 100, 90), dailyCount("items", 0, 0),
+		dailyCount("users", 5, 5), dailyCount("broken", 5, -1), dailyCount("orders", 12480, 11480), dailyCount("items", 0, 0),
+		dailyCount("visits", 5, 6),
 	}, logger)
 
 	payload := awaitPost(t, posted)
-	const want = "⚠️ Daily Data Comparison\nDate: 2026-08-21 (JST)\n\n" +
-		"Different: 1\n• Task 7: shop.orders → dr.orders (source 100, target 90, difference 10)\n\n" +
-		"Could not be counted: 1\n• Task 7: shop.broken → dr.broken (source 5, target failed)\n\n" +
-		"Matching: 2 of 4"
-	if text := payload["attachments"].([]interface{})[0].(map[string]interface{})["text"]; text != want {
-		t.Errorf("message = %q, want %q", text, want)
+	shown := payload["attachments"].([]interface{})[0].(map[string]interface{})
+	const want = "Matching: 2 of 5 tables\n" +
+		"❌ shop.orders (task 7): 1,000 missing (12,480 → 11,480)\n❌ shop.visits (task 7): 1 extra (5 → 6)\n" +
+		"❔ shop.broken (task 7): target could not be counted"
+	if shown["title"] != "⚠️ Daily summary · Aug 21" || shown["text"] != want {
+		t.Errorf("sent %q: %q, want %q", shown["title"], shown["text"], want)
 	}
 	if got := colour(t, payload); got != "warning" {
 		t.Errorf("colour = %q, want warning", got)
@@ -146,8 +147,8 @@ func TestTheDailyReportIsOneMessage(t *testing.T) {
 }
 
 func TestADayOnWhichEverythingMatchesIsReportedAsGood(t *testing.T) {
-	message, alert := dailyReport(reportedDay, []DailyCount{dailyCount("users", 5, 5)})
-	if alert != "good" || !strings.HasSuffix(message, "(JST)\n\nMatching: 1 of 1") {
+	title, message, alert := dailyReport(reportedDay, []DailyCount{dailyCount("users", 5, 5)})
+	if alert != "good" || title != "✅ Daily summary · Aug 21" || message != "Matching: 1 of 1 tables" {
 		t.Errorf("reported as %s: %q", alert, message)
 	}
 }
@@ -157,11 +158,11 @@ func TestALongReportIsCutShort(t *testing.T) {
 	for i := range counts {
 		counts[i] = dailyCount("orders", 2, 1)
 	}
-	message, _ := dailyReport(reportedDay, counts)
-	if got := strings.Count(message, "•"); got != dailyReportLines {
+	_, message, _ := dailyReport(reportedDay, counts)
+	if got := strings.Count(message, "❌"); got != dailyReportLines {
 		t.Errorf("%d tables are listed, want %d", got, dailyReportLines)
 	}
-	if !strings.Contains(message, "Different: 23\n") || !strings.Contains(message, "and 3 more") {
+	if !strings.Contains(message, "and 3 more") {
 		t.Errorf("message = %q, want the total and what was left out", message)
 	}
 }

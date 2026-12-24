@@ -43,11 +43,11 @@ func SendDailyReport(ctx context.Context, day time.Time, counts []DailyCount, lo
 		log.Info("[Monitor] The daily report to Slack is turned off")
 		return
 	}
-	message, alert := dailyReport(day, counts)
+	title, message, alert := dailyReport(day, counts)
 	notifier := slack.NewSlackNotifierFromConfig(cfg, log)
 	if !notifier.IsConfigured() {
 		if alert != slack.SlackAlertGood {
-			log.Errorf("[Monitor] There is no Slack webhook configured to report this with: %s", message)
+			log.Errorf("[Monitor] There is no Slack webhook configured to report this with: %s\n%s", title, message)
 		}
 		return
 	}
@@ -56,7 +56,7 @@ func SendDailyReport(ctx context.Context, day time.Time, counts []DailyCount, lo
 	defer cancel()
 	if err := notifier.SendNotification(ctx, message, &slack.SlackNotificationOptions{
 		AlertType: alert,
-		Trigger:   "daily-data-comparison",
+		Title:     title,
 	}); err != nil {
 		log.Warnf("[Monitor] Failed to send the daily report to Slack: %v", err)
 		return
@@ -64,39 +64,45 @@ func SendDailyReport(ctx context.Context, day time.Time, counts []DailyCount, lo
 	log.Infof("[Monitor] Daily report on %d table(s) sent to Slack", len(counts))
 }
 
-func dailyReport(day time.Time, counts []DailyCount) (string, slack.SlackAlertType) {
+// dailyReport answers the title and the text of the message.
+func dailyReport(day time.Time, counts []DailyCount) (title, text string, alert slack.SlackAlertType) {
 	var differing, failed []string
 	for _, c := range counts {
-		name := fmt.Sprintf("• Task %d: %s → %s", c.TaskID, c.Source, c.Target)
+		name := fmt.Sprintf("%s (task %d)", c.Source, c.TaskID)
 		switch {
 		case c.failed():
-			failed = append(failed, fmt.Sprintf("%s (source %s, target %s)",
-				name, countOrFailed(c.SourceCount), countOrFailed(c.TargetCount)))
+			failed = append(failed, fmt.Sprintf("❔ %s: %s could not be counted", name, c.uncounted()))
 		case c.differs():
-			differing = append(differing, fmt.Sprintf("%s (source %d, target %d, difference %d)",
-				name, c.SourceCount, c.TargetCount, c.SourceCount-c.TargetCount))
+			difference := slack.FormatCount(c.SourceCount-c.TargetCount) + " missing"
+			if c.TargetCount > c.SourceCount {
+				difference = slack.FormatCount(c.TargetCount-c.SourceCount) + " extra"
+			}
+			differing = append(differing, fmt.Sprintf("❌ %s: %s (%s → %s)", name, difference,
+				slack.FormatCount(c.SourceCount), slack.FormatCount(c.TargetCount)))
 		}
 	}
-	matching := len(counts) - len(differing) - len(failed)
 
-	status, alert := "✅", slack.SlackAlertGood
-	if matching < len(counts) {
-		status, alert = "⚠️", slack.SlackAlertWarning
+	date := day.Format("Jan 2")
+	matching := len(counts) - len(differing) - len(failed)
+	if matching == len(counts) {
+		return "✅ Daily summary · " + date, fmt.Sprintf("Matching: %d of %d tables", matching, len(counts)), slack.SlackAlertGood
 	}
-	sections := []string{fmt.Sprintf("%s Daily Data Comparison\nDate: %s (JST)", status, day.Format("2006-01-02"))}
-	if len(differing) > 0 {
-		sections = append(sections, fmt.Sprintf("Different: %d\n%s", len(differing), slack.FirstLines(differing, dailyReportLines)))
+	sections := []string{fmt.Sprintf("Matching: %d of %d tables", matching, len(counts))}
+	for _, lines := range [][]string{differing, failed} {
+		if len(lines) > 0 {
+			sections = append(sections, slack.FirstLines(lines, dailyReportLines))
+		}
 	}
-	if len(failed) > 0 {
-		sections = append(sections, fmt.Sprintf("Could not be counted: %d\n%s", len(failed), slack.FirstLines(failed, dailyReportLines)))
-	}
-	sections = append(sections, fmt.Sprintf("Matching: %d of %d", matching, len(counts)))
-	return strings.Join(sections, "\n\n"), alert
+	return "⚠️ Daily summary · " + date, strings.Join(sections, "\n"), slack.SlackAlertWarning
 }
 
-func countOrFailed(count int64) string {
-	if count < 0 {
-		return "failed"
+// uncounted names the ends that could not be counted.
+func (c DailyCount) uncounted() string {
+	switch {
+	case c.TargetCount >= 0:
+		return "source"
+	case c.SourceCount >= 0:
+		return "target"
 	}
-	return fmt.Sprint(count)
+	return "source and target"
 }
