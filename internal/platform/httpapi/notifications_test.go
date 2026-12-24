@@ -135,7 +135,10 @@ func TestATestMessageThatCannotBeSentIsRefused(t *testing.T) {
 		"no webhook":     `{}`,
 		"nothing stored": `{"slackWebhookUrl":"` + httpx.RedactedPassword + `"}`,
 		"plain http":     `{"slackWebhookUrl":"http://hooks.example.com/x"}`,
-		"channel":        `{"slackWebhookUrl":"https://hooks.example.com/x","slackChannel":"a b"}`,
+		"another host":   `{"slackWebhookUrl":"https://hooks.example.com/x"}`,
+		"a longer host":  `{"slackWebhookUrl":"https://hooks.slack.com.example.com/x"}`,
+		"a user name":    `{"slackWebhookUrl":"https://hooks.slack.com@example.com/x"}`,
+		"channel":        `{"slackWebhookUrl":"https://hooks.slack.com/x","slackChannel":"a b"}`,
 		"not JSON":       `nope`,
 	} {
 		t.Run(name, func(t *testing.T) {

@@ -138,6 +138,9 @@ func UpdateNotificationsHandler(w http.ResponseWriter, r *http.Request) {
 //
 // It sends one message with the webhook and the channel in the request, so that
 // they can be tried before they are saved. The mask stands for the stored webhook.
+// One that is not stored has to be Slack's own: this request goes out at once and
+// its answer is shown, so any other address would let a caller read what only
+// this server can reach.
 func SendTestNotificationHandler(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		SlackWebhookURL string `json:"slackWebhookUrl"`
@@ -155,8 +158,10 @@ func SendTestNotificationHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		webhook = stored.SlackWebhookURL
-	} else if problem := webhookProblem(webhook); problem != "" {
-		refuseNotifications(w, http.StatusBadRequest, problem)
+	} else if path, isSlack := strings.CutPrefix(webhook, slackHooks); isSlack {
+		webhook = slackHooks + path
+	} else if webhook != "" {
+		refuseNotifications(w, http.StatusBadRequest, "save this webhook first: only one that starts with "+slackHooks+" can be tested before that")
 		return
 	}
 	if webhook == "" {
@@ -181,6 +186,9 @@ func SendTestNotificationHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	writeStatus(w, http.StatusOK, map[string]interface{}{"success": true})
 }
+
+// slackHooks is where Slack takes the messages of a webhook.
+const slackHooks = "https://hooks.slack.com/"
 
 // testMessageTimeout is short because somebody is waiting for the answer.
 const testMessageTimeout = 10 * time.Second
