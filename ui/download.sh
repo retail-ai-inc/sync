@@ -7,7 +7,14 @@ cd "$(dirname "$0")"
 
 url="https://github.com/retail-ai-inc/sync-ui/releases/download/$UI_VERSION/dist.zip"
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+# Puts the previous UI back if the script ends before the new one is in place.
+cleanup() {
+	rm -rf "$work" dist.new
+	if [ ! -e dist ] && [ -d dist.old ]; then
+		mv dist.old dist
+	fi
+}
+trap cleanup EXIT
 # Some shells skip the EXIT trap when a signal ends them.
 trap 'exit 1' HUP INT TERM
 
@@ -35,6 +42,15 @@ if [ ! -f "$work/dist/index.html" ]; then
 	echo "The UI $UI_VERSION has no dist/index.html in its zip, so ui/dist is left as it was" >&2
 	exit 1
 fi
-rm -rf dist
-mv "$work/dist" dist
+# The temporary directory may be on another filesystem, where mv is a copy that
+# can fail half way. That copy finishes before the previous UI is touched, and
+# what is left are renames.
+rm -rf dist.new
+mv "$work/dist" dist.new
+if [ -d dist ]; then
+	rm -rf dist.old
+	mv dist dist.old
+fi
+mv dist.new dist
+rm -rf dist.old
 echo "Unpacked into ui/dist"
