@@ -1,6 +1,10 @@
 package mysqlmongo
 
 import (
+	"crypto/aes"
+	"crypto/cipher"
+	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"reflect"
 	"strings"
@@ -262,5 +266,67 @@ func TestAFieldSecurityRuleThatCannotBeHonouredIsRefused(t *testing.T) {
 				t.Errorf("err = %v, want it refused", err)
 			}
 		})
+	}
+}
+
+func TestAFieldSecurityRuleOfAnUnknownTypeIsRefused(t *testing.T) {
+	policy := rule("Amount")
+	policy.FieldSecurity[0].SecurityType = "encryptd"
+	if _, err := shapeOf(ledgerLines(), policy); !errors.Is(err, domain.ErrUnrecoverable) {
+		t.Errorf("err = %v, want it refused", err)
+	}
+}
+
+// What comes back has to be the value, not how the program happened to print it.
+func TestAnEncryptedColumnDecryptsToTheValueMySQLHolds(t *testing.T) {
+	key := []byte("0123456789abcdef0123456789abcdef")
+	t.Setenv("SYNC_FIELD_KEY", hex.EncodeToString(key))
+	block, _ := aes.NewCipher(key)
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	table := ledgerLines()
+	table.AddColumn("OpenedAt", "datetime", "", "")
+	table.AddColumn("Seal", "varbinary(8)", "", "")
+	row := []interface{}{uint64(1), int64(2), "-1.5000", "2026-01-02", "2026-01-02 03:04:05.123456",
+		"2026-01-02 03:04:05", "\x00\xff\x10"}
+	want := map[string]string{"Direction": "CREDIT", "Amount": "-1.5000", "BookedOn": "2026-01-02",
+		"SettledAt": "2026-01-02 03:04:05.123456", "SettledAtRaw": "2026-01-02 03:04:05.123456",
+		"OpenedAt": "2026-01-02 03:04:05", "Seal": "\x00\xff\x10"}
+
+	policy := security.TableSecurity{SecurityEnabled: true}
+	for _, c := range table.Columns[1:] {
+		policy.FieldSecurity = append(policy.FieldSecurity,
+			security.FieldSecurityConfig{Field: c.Name, SecurityType: "Encrypted"})
+	}
+	doc, err := shapeFor(t, table, policy).document(row)
+	if err != nil {
+		t.Fatalf("document: %v", err)
+	}
+	for _, field := range doc[1:] {
+		text, _ := field.Value.(string)
+		sealed, err := base64.StdEncoding.DecodeString(text)
+		if err != nil || len(sealed) < gcm.NonceSize() {
+			t.Errorf("%s = %v, want it encrypted", field.Key, field.Value)
+			continue
+		}
+		plain, err := gcm.Open(nil, sealed[:gcm.NonceSize()], sealed[gcm.NonceSize():], nil)
+		if err != nil || string(plain) != want[field.Key] {
+			t.Errorf("%s decrypts to %q (%v), want %q", field.Key, plain, err, want[field.Key])
+		}
+	}
+}
+
+// A validator asks for a type, so a masked amount written as text would stop the task.
+func TestAMaskedAmountIsStillADecimal(t *testing.T) {
+	doc, err := shapeFor(t, ledgerLines(), rule("Amount")).document([]interface{}{
+		uint64(1), int64(1), "123.4500", "2026-01-01", nil})
+	if err != nil {
+		t.Fatalf("document: %v", err)
+	}
+	if doc[2].Value != decimal(t, "0") {
+		t.Errorf("Amount = %#v, want a decimal zero", doc[2].Value)
 	}
 }

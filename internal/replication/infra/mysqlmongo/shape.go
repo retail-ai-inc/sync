@@ -116,6 +116,27 @@ func identityOf(table *schema.Table) []int {
 	return append([]int(nil), table.PKColumns...)
 }
 
+// The kinds of field security rule.
+const (
+	masked    = "masked"
+	encrypted = "encrypted"
+)
+
+func kindOf(rule security.FieldSecurityConfig) string {
+	return strings.ToLower(strings.TrimSpace(rule.SecurityType))
+}
+
+// kindFor is the kind of the first rule that names the column, which is the one
+// ProcessValue applies.
+func (s *shape) kindFor(name string) string {
+	for _, rule := range s.policy.FieldSecurity {
+		if strings.EqualFold(rule.Field, name) {
+			return kindOf(rule)
+		}
+	}
+	return ""
+}
+
 // secure marks the columns the task's field security covers, refusing a rule
 // that could not be honoured.
 func (s *shape) secure() error {
@@ -123,6 +144,10 @@ func (s *shape) secure() error {
 		return nil
 	}
 	for _, rule := range s.policy.FieldSecurity {
+		if kind := kindOf(rule); kind != masked && kind != encrypted {
+			return domain.Unrecoverable("field security gives %s.%s the type %q, which is neither "+
+				"%q nor %q", s.name, rule.Field, rule.SecurityType, masked, encrypted)
+		}
 		found := false
 		for i := range s.columns {
 			if !strings.EqualFold(s.columns[i].Name, rule.Field) {

@@ -43,7 +43,7 @@ func (s *shape) document(row []interface{}) (bson.D, error) {
 				"MongoDB: %v", s.name, c.Name, c.RawType, s.describe(row), err)
 		}
 		if c.secured {
-			value = security.ProcessValue(value, c.Name, s.policy)
+			value = s.protect(c, value)
 			// The companion is the same value in another form, so the rule covers it.
 			raw = security.ProcessValue(raw, c.Name, s.policy)
 		}
@@ -53,6 +53,38 @@ func (s *shape) document(row []interface{}) (bson.D, error) {
 		}
 	}
 	return doc, nil
+}
+
+// protect applies the column's field security rule. What is encrypted is the
+// value as MySQL prints it, or a binary column's own bytes, so that decrypting
+// gives the value back; a masked amount or binary keeps the type a validator
+// asks of the field.
+func (s *shape) protect(c column, value interface{}) interface{} {
+	encrypts := s.kindFor(c.Name) == encrypted
+	switch v := value.(type) {
+	case bson.Binary:
+		value = v.Data
+	case time.Time:
+		if encrypts {
+			value = c.print(v)
+		}
+	case bson.Decimal128:
+		if !encrypts {
+			return bson.NewDecimal128(0x3040000000000000, 0)
+		}
+	}
+	return security.ProcessValue(value, c.Name, s.policy)
+}
+
+// print writes a date or a time as MySQL does.
+func (c column) print(at time.Time) string {
+	switch {
+	case c.Type == schema.TYPE_DATE:
+		return at.Format("2006-01-02")
+	case c.digits == 0:
+		return at.Format("2006-01-02 15:04:05")
+	}
+	return at.Format("2006-01-02 15:04:05." + strings.Repeat("0", c.digits))
 }
 
 // address builds the filter that finds a row's document, and the same thing as
@@ -113,7 +145,7 @@ func (c column) convert(value interface{}) (converted, raw interface{}, err erro
 			return nil, nil, err
 		}
 		if c.keepsRaw() {
-			raw = at.Format("2006-01-02 15:04:05." + strings.Repeat("0", c.digits))
+			raw = c.print(at)
 		}
 		converted = at
 	case schema.TYPE_ENUM:
