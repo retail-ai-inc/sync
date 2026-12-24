@@ -11,10 +11,11 @@ import (
 // JobView is one job as the list endpoint reports it: the stored job together
 // with the configuration read out of it and the status the two agree on.
 type JobView struct {
-	Job    domain.BackupJob
-	Config domain.Config
-	Status string
-	Name   string
+	Job                domain.BackupJob
+	Config             domain.Config
+	Status             string
+	Name               string
+	ConfigurationError string
 }
 
 // ListJobs returns every job with its configuration resolved.
@@ -32,13 +33,18 @@ func ListJobs() ([]JobView, error) {
 	for _, job := range jobs {
 		config, err := job.Config()
 		if err != nil {
-			logrus.Warnf("[Backup] Failed to parse backup configuration JSON: %v", err)
+			logrus.Warnf("[Backup] Job %d has an unusable configuration: %v", job.ID(), err)
+		}
+		configurationError := ""
+		if job.ConfigurationError() != nil {
+			configurationError = "Stored credentials cannot be decrypted; check SYNC_CONFIG_KEY and update this job's credentials."
 		}
 		views = append(views, JobView{
-			Job:    job,
-			Config: config,
-			Status: job.Status(config),
-			Name:   job.DisplayName(config),
+			ConfigurationError: configurationError,
+			Job:                job,
+			Config:             config,
+			Status:             job.Status(config),
+			Name:               job.DisplayName(config),
 		})
 	}
 	return views, nil

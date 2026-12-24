@@ -73,7 +73,7 @@ func UpdateUserAccessAndStatus(userID, access, status string) (map[string]interf
 		updateParams = append(updateParams, access)
 	}
 	if status != "" {
-		updateFields = append(updateFields, "status = ?")
+		updateFields = append(updateFields, "status = ?", "activation_pending = 0")
 		updateParams = append(updateParams, status)
 	}
 	if len(updateFields) == 0 {

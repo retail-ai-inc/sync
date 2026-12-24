@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/retail-ai-inc/sync/internal/platform/dsn"
 	"github.com/sirupsen/logrus"
 )
 
@@ -100,6 +101,12 @@ func WithoutPassword(conn map[string]interface{}) map[string]interface{} {
 	}
 	if text, ok := safe["password"].(string); ok && text != "" {
 		safe["password"] = RedactedPassword
+	}
+	if raw, ok := safe["url"].(string); ok {
+		safe["url"] = dsn.RedactURL(raw)
+	}
+	if account, ok := safe["serviceAccount"].(string); ok && account != "" {
+		safe["serviceAccount"] = RedactedPassword
 	}
 	return safe
 }

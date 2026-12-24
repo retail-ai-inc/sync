@@ -209,6 +209,23 @@ func TestUpdateUserPasswordOnAnUnknownUserSaysSo(t *testing.T) {
 	}
 }
 
+func TestDelayedLegacyRehashCannotOverwritePasswordReset(t *testing.T) {
+	db := useTempDB(t)
+	insertUser(t, db, "alice", "legacy", "Alice", "admin")
+	if err := UpdateUserPassword("alice", "replacement"); err != nil {
+		t.Fatal(err)
+	}
+	if err := rehashUserPassword("alice", "legacy", "legacy"); err != nil {
+		t.Fatal(err)
+	}
+	if valid, _, err := ValidateUser("alice", "replacement"); err != nil || !valid {
+		t.Fatal("delayed rehash overwrote the reset password")
+	}
+	if valid, _, err := ValidateUser("alice", "legacy"); err != nil || valid {
+		t.Fatal("old password accepted after reset")
+	}
+}
+
 func TestGetUserDataStripsPassword(t *testing.T) {
 	db := useTempDB(t)
 	insertUser(t, db, "alice", "secret", "Alice", "admin")

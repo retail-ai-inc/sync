@@ -91,9 +91,7 @@ func TestLoginReportsAStoreFailure(t *testing.T) {
 	}
 }
 
-// TestLogoutDoesNotSignAnybodyElseOut records what logging out means now that
-// the token is the identity: the client discards it, and nothing on the server
-// changes.
+// Logging out without a token leaves other callers signed in.
 func TestLogoutDoesNotSignAnybodyElseOut(t *testing.T) {
 	db := useTempDB(t)
 	insertUser(t, db, "alice", "secret", "Alice", "admin")
@@ -102,7 +100,7 @@ func TestLogoutDoesNotSignAnybodyElseOut(t *testing.T) {
 		t.Fatalf("Login: %v", err)
 	}
 
-	Logout()
+	Logout("")
 
 	if got := IdentifyFromHeader(token); got != "alice" {
 		t.Errorf("another caller's token proves %q after a logout, want alice", got)

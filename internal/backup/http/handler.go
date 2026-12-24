@@ -44,6 +44,7 @@ func BackupListHandler(w http.ResponseWriter, r *http.Request) {
 			"id":                 v.Job.ID(),
 			"name":               v.Name,
 			"sourceType":         v.Config.SourceType,
+			"configurationError": v.ConfigurationError,
 			"database":           httpx.WithoutPassword(v.Config.Database),
 			"destination":        httpx.WithoutPassword(v.Config.Destination),
 			"schedule":           v.Config.Schedule,
@@ -116,6 +117,9 @@ func BackupUpdateHandler(w http.ResponseWriter, r *http.Request) {
 	var incomplete *domain.MissingFieldsError
 	switch err := app.UpdateJob(id, req); {
 	case err == nil:
+	case errors.Is(err, app.ErrCredentialReplacementRequired):
+		httpx.ErrorJSONStatus(w, http.StatusBadRequest, "credentials must be replaced", err)
+		return
 	case errors.As(err, &incomplete):
 		// The caller's mistake, not this program's, and it is worth a status
 		// that says so: the alternative was storing a job stripped of

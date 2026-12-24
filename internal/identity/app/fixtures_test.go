@@ -97,12 +97,7 @@ func currentDB(t *testing.T) *sql.DB {
 	return db
 }
 
-// infraSaveGoogleUser and infraGetUserByUsername reach the store directly, so a
-// test can exercise the half of the Google flow that does not leave the machine.
-func infraSaveGoogleUser(email, name string) (string, string, error) {
-	return infra.SaveGoogleUser(email, name)
-}
-
+// infraGetUserByUsername reads the account saved by the Google flow.
 func infraGetUserByUsername(username string) (map[string]interface{}, error) {
 	return infra.GetUserByUsername(username)
 }

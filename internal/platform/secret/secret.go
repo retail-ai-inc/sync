@@ -143,18 +143,27 @@ var connectionKeys = []string{"sourceConn", "targetConn"}
 // parsed by two packages with two different shapes, and a field neither of them
 // models must not be dropped on the way through.
 func SealTaskConfig(configJSON string) (string, error) {
-	return transformTaskConfig(configJSON, func(value string) (string, error) {
+	return transformConfig(configJSON, connectionKeys, credentialKeys, func(value string) (string, error) {
 		return Default.Seal(value)
 	})
 }
 
 func OpenTaskConfig(configJSON string) (string, error) {
-	return transformTaskConfig(configJSON, func(value string) (string, error) {
+	return transformConfig(configJSON, connectionKeys, credentialKeys, func(value string) (string, error) {
 		return Default.Open(value)
 	})
 }
 
-func transformTaskConfig(configJSON string, transform func(string) (string, error)) (string, error) {
+// Backup credentials include URLs and service-account documents as well as passwords.
+func SealBackupConfig(configJSON string) (string, error) {
+	return transformConfig(configJSON, []string{"database", "destination"}, []string{"password", "url", "serviceAccount"}, Default.Seal)
+}
+
+func OpenBackupConfig(configJSON string) (string, error) {
+	return transformConfig(configJSON, []string{"database", "destination"}, []string{"password", "url", "serviceAccount"}, Default.Open)
+}
+
+func transformConfig(configJSON string, connections, fields []string, transform func(string) (string, error)) (string, error) {
 	if strings.TrimSpace(configJSON) == "" {
 		return configJSON, nil
 	}
@@ -168,12 +177,12 @@ func transformTaskConfig(configJSON string, transform func(string) (string, erro
 	}
 
 	changed := false
-	for _, connectionKey := range connectionKeys {
+	for _, connectionKey := range connections {
 		connection, ok := document[connectionKey].(map[string]interface{})
 		if !ok {
 			continue
 		}
-		for _, field := range credentialKeys {
+		for _, field := range fields {
 			current, ok := connection[field].(string)
 			if !ok || current == "" {
 				continue
