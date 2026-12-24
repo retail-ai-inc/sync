@@ -1,0 +1,77 @@
+package httpapi
+
+import (
+	"net/http"
+	"strings"
+	"testing"
+
+	"github.com/retail-ai-inc/sync/internal/platform/config"
+	"github.com/retail-ai-inc/sync/internal/platform/httpx"
+)
+
+const notificationsPath = "/settings/notifications"
+
+func TestTheWebhookIsNeverAnswered(t *testing.T) {
+	admin, guest := withUsers(t)
+	const webhook = "https://hooks.example.com/services/T0/B0/secret"
+
+	saved := call(t, http.MethodPut, notificationsPath, `{"rowCountMonitoring":true,"dailyReportTime":"09:30",
+		"slackWebhookUrl":"`+webhook+`","slackChannel":"#sync"}`, admin)
+	if saved.Code != http.StatusOK {
+		t.Fatalf("PUT = %d: %s", saved.Code, saved.Body)
+	}
+	read := call(t, http.MethodGet, notificationsPath, "", guest)
+	for _, answer := range []string{saved.Body.String(), read.Body.String()} {
+		if strings.Contains(answer, "secret") || !strings.Contains(answer, httpx.RedactedPassword) {
+			t.Errorf("the webhook is not masked: %s", answer)
+		}
+	}
+
+	// The mask means the stored one, and an empty string removes it.
+	for _, step := range []struct{ sent, want string }{{httpx.RedactedPassword, webhook}, {"", ""}} {
+		if rec := call(t, http.MethodPut, notificationsPath,
+			`{"dailyReportTime":"10:00","slackWebhookUrl":"`+step.sent+`"}`, admin); rec.Code != http.StatusOK {
+			t.Fatalf("PUT = %d: %s", rec.Code, rec.Body)
+		}
+		if got, err := config.LoadNotifications(); err != nil || got.SlackWebhookURL != step.want {
+			t.Errorf("after sending %q the webhook is %q, %v", step.sent, got.SlackWebhookURL, err)
+		}
+	}
+}
+
+func TestNotificationsThatCannotWorkAreRefused(t *testing.T) {
+	admin, _ := withUsers(t)
+	for name, body := range map[string]string{
+		"time":        `{"dailyReportTime":"25:00"}`,
+		"plain http":  `{"slackWebhookUrl":"http://hooks.example.com/x"}`,
+		"not a URL":   `{"slackWebhookUrl":"-o/tmp/x"}`,
+		"channel":     `{"slackChannel":"#a\",\"x\":\"b"}`,
+		"not JSON":    `nope`,
+		"wrong types": `{"rowCountMonitoring":"yes"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if rec := call(t, http.MethodPut, notificationsPath, body, admin); rec.Code != http.StatusBadRequest {
+				t.Errorf("PUT = %d: %s", rec.Code, rec.Body)
+			}
+		})
+	}
+	if got, err := config.LoadNotifications(); err != nil || got != (config.Notifications{DailyReport: true, DailyReportTime: "00:05"}) {
+		t.Errorf("a refused change was stored: %+v, %v", got, err)
+	}
+}
+
+// A console from before these settings existed saves /settings without them.
+func TestSavingTheReplicationSettingsLeavesTheNotificationsAlone(t *testing.T) {
+	admin, _ := withUsers(t)
+	want := config.Notifications{RowCountMonitoring: true, DailyReportTime: "09:30",
+		SlackWebhookURL: "https://hooks.example.com/x", SlackChannel: "#sync"}
+	if err := config.SaveNotifications(want); err != nil {
+		t.Fatal(err)
+	}
+	if rec := call(t, http.MethodPut, "/settings", `{"batchMaxEvents":5}`, admin); rec.Code != http.StatusOK {
+		t.Fatalf("PUT /settings = %d: %s", rec.Code, rec.Body)
+	}
+	if got, err := config.LoadNotifications(); err != nil || got != want {
+		t.Errorf("the notifications are now %+v, %v", got, err)
+	}
+}

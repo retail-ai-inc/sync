@@ -101,9 +101,10 @@ func globalFingerprint(cfg *config.Config) string {
 		Webhook       string
 		Channel       string
 		LogLevel      string
+		DailyReport   string
 	}{
 		cfg.EnableTableRowCountMonitoring, cfg.MonitorInterval, cfg.RowCountInterval,
-		cfg.SlackWebhookURL, cfg.SlackChannel, cfg.LogLevel,
+		cfg.SlackWebhookURL, cfg.SlackChannel, cfg.LogLevel, cfg.DailyReportTime,
 	})
 	if err != nil {
 		return time.Now().String()

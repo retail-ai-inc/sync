@@ -42,7 +42,10 @@ CREATE TABLE IF NOT EXISTS config_global (
     mongo_whole_documents             INTEGER NOT NULL DEFAULT 0,
     recopy_on_unusable_position       INTEGER NOT NULL DEFAULT 1,
     redis_buffer_max_bytes            INTEGER NOT NULL DEFAULT 0,
-    row_count_interval_seconds        INTEGER NOT NULL DEFAULT 3600
+    row_count_interval_seconds        INTEGER NOT NULL DEFAULT 3600,
+    daily_report_enabled              INTEGER NOT NULL DEFAULT 1,
+    -- A time of day in Japan.
+    daily_report_time                 TEXT    NOT NULL DEFAULT '00:05'
 );
 
 CREATE TABLE IF NOT EXISTS sync_tasks (
@@ -212,6 +215,9 @@ var addedColumns = []struct{ table, column, definition string }{
 	// sides, which on a sharded source is every shard per collection. It ran
 	// every sixty seconds because monitor_interval was the only knob there was.
 	{"config_global", "row_count_interval_seconds", "INTEGER NOT NULL DEFAULT 3600"},
+	// On, because it was sent before there was a switch for it.
+	{"config_global", "daily_report_enabled", "INTEGER NOT NULL DEFAULT 1"},
+	{"config_global", "daily_report_time", "TEXT NOT NULL DEFAULT '00:05'"},
 }
 
 // addColumns adds each of those columns if it is missing. SQLite has no ADD

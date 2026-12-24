@@ -109,7 +109,8 @@ func (s *SlackNotifier) SendNotification(ctx context.Context, message string, op
 		return nil
 	}
 
-	if s.scriptPath == "" {
+	// The script refuses to run without a channel.
+	if s.scriptPath == "" || s.channel == "" {
 		return s.postToWebhook(ctx, message, opts)
 	}
 

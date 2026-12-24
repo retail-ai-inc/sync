@@ -108,57 +108,79 @@ func colour(t *testing.T, payload map[string]interface{}) string {
 	return value
 }
 
-// TestADifferenceIsReportedToSlack covers the path that exists for one reason.
-func TestADifferenceIsReportedToSlack(t *testing.T) {
-	logger, out := captureBackgroundLog()
-	url, posted := webhook(t)
-	seedGlobalConfig(t, url, "#dr")
+var reportedDay = time.Date(2026, 8, 21, 0, 0, 0, 0, time.UTC)
 
-	SendTableComparisonSlackNotification(context.Background(), config.SyncConfig{ID: 7},
-		"shop", "orders", "shop", "orders", 100, 90,
-		time.Date(2026, 8, 21, 0, 0, 0, 0, time.UTC), logger)
-
-	payload := awaitPost(t, posted)
-
-	text, _ := payload["text"].(string)
-	for _, want := range []string{"Task ID: 7", "shop.orders", "Source: 100", "Target: 90", "Difference: 10"} {
-		if !strings.Contains(text, want) {
-			t.Errorf("message = %q, want it to carry %q", text, want)
-		}
-	}
-	if !strings.Contains(text, "2026-08-21") {
-		t.Errorf("message = %q, want the day it compares named", text)
-	}
-	if got := colour(t, payload); got != "warning" {
-		t.Errorf("colour = %q, want warning for a difference", got)
-	}
-	if channel, _ := payload["channel"].(string); channel != "#dr" {
-		t.Errorf("channel = %q, want the configured one", channel)
-	}
-
-	awaitLog(t, out, "notification sent")
+func dailyCount(table string, source, target int64) DailyCount {
+	return DailyCount{TaskID: 7, Source: "shop." + table, Target: "dr." + table, SourceCount: source, TargetCount: target}
 }
 
-// TestAnAgreementIsReportedAsGood records that the daily comparison reports
-// both outcomes.
-func TestAnAgreementIsReportedAsGood(t *testing.T) {
-	logger, _ := captureBackgroundLog()
+// One message used to be sent per table, and none for a table that could not be
+// counted.
+func TestTheDailyReportIsOneMessage(t *testing.T) {
+	logger, out := captureBackgroundLog()
 	url, posted := webhook(t)
 	seedGlobalConfig(t, url, "")
 
-	SendTableComparisonSlackNotification(context.Background(), config.SyncConfig{ID: 7},
-		"shop", "orders", "shop", "orders", 100, 100, time.Now(), logger)
+	SendDailyReport(context.Background(), reportedDay, []DailyCount{
+		dailyCount("users", 5, 5), dailyCount("broken", 5, -1), dailyCount("orders", 100, 90), dailyCount("items", 0, 0),
+	}, logger)
 
 	payload := awaitPost(t, posted)
-	if got := colour(t, payload); got != "good" {
-		t.Errorf("colour = %q, want good when the two sides agree", got)
+	const want = "⚠️ Daily Data Comparison\nDate: 2026-08-21 (JST)\n\n" +
+		"Different: 1\n• Task 7: shop.orders → dr.orders (source 100, target 90, difference 10)\n\n" +
+		"Could not be counted: 1\n• Task 7: shop.broken → dr.broken (source 5, target failed)\n\n" +
+		"Matching: 2 of 4"
+	if text, _ := payload["text"].(string); text != want {
+		t.Errorf("message = %q, want %q", text, want)
 	}
-	if text, _ := payload["text"].(string); !strings.Contains(text, "Difference: 0") {
-		t.Errorf("message = %q, want a difference of zero", text)
+	if got := colour(t, payload); got != "warning" {
+		t.Errorf("colour = %q, want warning", got)
 	}
 	if _, present := payload["channel"]; present {
 		t.Error("a channel was sent although none is configured, which overrides the webhook's own")
 	}
+	if len(posted) != 0 {
+		t.Error("more than one message was sent")
+	}
+	awaitLog(t, out, "sent to Slack")
+}
+
+func TestADayOnWhichEverythingMatchesIsReportedAsGood(t *testing.T) {
+	message, alert := dailyReport(reportedDay, []DailyCount{dailyCount("users", 5, 5)})
+	if alert != "good" || !strings.HasSuffix(message, "(JST)\n\nMatching: 1 of 1") {
+		t.Errorf("reported as %s: %q", alert, message)
+	}
+}
+
+func TestALongReportIsCutShort(t *testing.T) {
+	counts := make([]DailyCount, dailyReportLines+3)
+	for i := range counts {
+		counts[i] = dailyCount("orders", 2, 1)
+	}
+	message, _ := dailyReport(reportedDay, counts)
+	if got := strings.Count(message, "•"); got != dailyReportLines {
+		t.Errorf("%d tables are listed, want %d", got, dailyReportLines)
+	}
+	if !strings.Contains(message, "Different: 23\n") || !strings.Contains(message, "and 3 more") {
+		t.Errorf("message = %q, want the total and what was left out", message)
+	}
+}
+
+func TestTheDailyReportCanBeTurnedOff(t *testing.T) {
+	logger, out := captureBackgroundLog()
+	url, posted := webhook(t)
+	seedGlobalConfig(t, url, "#dr")
+	if err := config.SaveNotifications(config.Notifications{
+		RowCountMonitoring: true, DailyReportTime: "00:05", SlackWebhookURL: url,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	SendDailyReport(context.Background(), reportedDay, []DailyCount{dailyCount("orders", 100, 90)}, logger)
+	if len(posted) != 0 {
+		t.Error("a report was sent although it is turned off")
+	}
+	awaitLog(t, out, "turned off")
 }
 
 // TestAWebhookThatRefusesIsReported records that a notifier which cannot
@@ -172,8 +194,7 @@ func TestAWebhookThatRefusesIsReported(t *testing.T) {
 	t.Cleanup(server.Close)
 	seedGlobalConfig(t, server.URL, "#dr")
 
-	SendTableComparisonSlackNotification(context.Background(), config.SyncConfig{ID: 7},
-		"shop", "orders", "shop", "orders", 100, 90, time.Now(), logger)
+	SendDailyReport(context.Background(), reportedDay, []DailyCount{dailyCount("orders", 100, 90)}, logger)
 
-	awaitLog(t, out, "Failed to send Slack notification")
+	awaitLog(t, out, "Failed to send the daily report")
 }

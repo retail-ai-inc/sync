@@ -297,3 +297,19 @@ func TestSendHelpersFormatTheirMessages(t *testing.T) {
 		})
 	}
 }
+
+// cloudbuild.sh exits when it is given no channel, and a webhook has one of its own.
+func TestWithoutAChannelTheScriptIsPassedOver(t *testing.T) {
+	posted := 0
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { posted++ }))
+	defer server.Close()
+
+	n := NewSlackNotifier(server.URL, "", logrus.New())
+	n.scriptPath = "/bin/false"
+	if err := n.SendNotification(context.Background(), "hello", nil); err != nil {
+		t.Fatal(err)
+	}
+	if posted != 1 {
+		t.Errorf("posted %d times, want once", posted)
+	}
+}

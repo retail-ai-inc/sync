@@ -248,10 +248,15 @@ func getMongoDBActiveChangeStreams(ctx context.Context, client *mongo.Client) ([
 	return activeStreams, csCount, nil
 }
 
-func LogYesterdayMongoDBVolume(ctx context.Context, sc config.SyncConfig, log *logrus.Logger, yesterdayStart, yesterdayEnd time.Time) {
+// LogYesterdayMongoDBVolume logs yesterday's count of every table that has a date
+// condition, and returns them for the daily report.
+func LogYesterdayMongoDBVolume(ctx context.Context, sc config.SyncConfig, log *logrus.Logger,
+	yesterdayStart, yesterdayEnd time.Time) (counts []DailyCount) {
 	srcClient, tgtClient, disconnect, ok := connectBothMongo(ctx, sc, log, " for daily summary")
 	if !ok {
-		return
+		// The reason is in the log. Left out of the report, the task would look
+		// like one with nothing to count.
+		return []DailyCount{{TaskID: sc.ID, Source: "source", Target: "target", SourceCount: -1, TargetCount: -1}}
 	}
 	defer disconnect()
 
@@ -378,11 +383,14 @@ func LogYesterdayMongoDBVolume(ctx context.Context, sc config.SyncConfig, log *l
 				sc.ID, srcDBName, tblMap.SourceTable, tgtDBName, tblMap.TargetTable,
 				yesterdayStart.Format("2006-01-02"), srcCount, tgtCount, syncedCount, dateRangeField)
 
-			// Send Slack notification for this table comparison
-			SendTableComparisonSlackNotification(ctx, sc, srcDBName, tblMap.SourceTable, tgtDBName, tblMap.TargetTable,
-				srcCount, tgtCount, yesterdayStart, log)
+			counts = append(counts, DailyCount{
+				TaskID: sc.ID,
+				Source: srcDBName + "." + tblMap.SourceTable, Target: tgtDBName + "." + tblMap.TargetTable,
+				SourceCount: srcCount, TargetCount: tgtCount,
+			})
 		}
 	}
+	return counts
 }
 
 // forTarget restates a count query for a renamed target. Its conditions name the
