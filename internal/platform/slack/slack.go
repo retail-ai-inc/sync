@@ -7,9 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -21,7 +18,6 @@ type SlackNotifier struct {
 	webhookURL string
 	channel    string
 	username   string
-	scriptPath string
 	logger     *logrus.Logger
 }
 
@@ -46,7 +42,6 @@ func NewSlackNotifier(webhookURL, channel string, logger *logrus.Logger) *SlackN
 		webhookURL: webhookURL,
 		channel:    channel,
 		username:   "sync-service",
-		scriptPath: findCloudBuildScript(),
 		logger:     logger,
 	}
 }
@@ -71,35 +66,19 @@ type ConfigProvider interface {
 	GetSlackChannel() string
 }
 
-func findCloudBuildScript() string {
-	possiblePaths := []string{
-		"/app/cloudbuild.sh",
-		"./cloudbuild.sh",
-		"../cloudbuild.sh",
-	}
-
-	for _, path := range possiblePaths {
-		if _, err := os.Stat(path); err == nil {
-			absPath, _ := filepath.Abs(path)
-			return absPath
-		}
-	}
-
-	return ""
-}
-
-// IsConfigured checks if Slack notification is properly configured. It no
-// longer requires cloudbuild.sh.
+// IsConfigured checks if Slack notification is properly configured.
 func (s *SlackNotifier) IsConfigured() bool {
 	return s.webhookURL != ""
 }
 
-// SendNotification sends a notification to Slack.
+// slackText escapes the three characters Slack gives a meaning to.
+var slackText = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
+
+// SendNotification posts a message to the webhook.
 //
-// It posts to the webhook directly. The script is still used when one is
-// present, because a deployment may rely on what it adds, but it is no longer
-// required — and an alert that could not be sent is now an error rather than a
-// debug line and a nil.
+// It used to run cloudbuild.sh, which puts the message into JSON as it is. A
+// quote or an ampersand broke the request, and the script reported success, so
+// an alert that quoted an error was lost without a trace.
 func (s *SlackNotifier) SendNotification(ctx context.Context, message string, opts *SlackNotificationOptions) error {
 	if !s.IsConfigured() {
 		// Not an error: a deployment with no webhook has asked for no alerts.
@@ -108,73 +87,17 @@ func (s *SlackNotifier) SendNotification(ctx context.Context, message string, op
 		s.logger.Debugf("[Slack] Notification skipped - no webhook configured: %s", message)
 		return nil
 	}
-
-	// The script refuses to run without a channel.
-	if s.scriptPath == "" || s.channel == "" {
-		return s.postToWebhook(ctx, message, opts)
-	}
-
-	if opts == nil {
-		opts = &SlackNotificationOptions{
-			AlertType: SlackAlertGood,
-		}
-	}
-
-	args := []string{
-		"-w", s.webhookURL,
-		"-c", s.channel,
-		"-u", s.username,
-		"-m", message,
-	}
-
-	if opts.AlertType != "" {
-		args = append(args, "-a", string(opts.AlertType))
-	}
-
-	if opts.BranchName != "" {
-		args = append(args, "-b", opts.BranchName)
-	}
-	if opts.Trigger != "" {
-		args = append(args, "-t", opts.Trigger)
-	}
-	if opts.CommitURL != "" {
-		args = append(args, "-U", opts.CommitURL)
-	}
-
-	cmdArgs := append([]string{s.scriptPath}, args...)
-	fullCommand := strings.Join(cmdArgs, " ")
-
-	s.logger.Infof("[Slack] Sending notification: %s", message)
-	s.logger.Debugf("[Slack] Executing command: %s", fullCommand)
-
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-
-	// Use exec.Command with separate arguments instead of bash -c
-	cmd := exec.CommandContext(ctx, s.scriptPath, args...)
-	cmd.Stderr = os.Stderr
-
-	output, err := cmd.Output()
-	if err != nil {
-		s.logger.Errorf("[Slack] Failed to send notification: %v, output: %s", err, string(output))
-		return fmt.Errorf("slack notification failed: %w", err)
-	}
-
-	s.logger.Infof("[Slack] Notification sent successfully")
-	s.logger.Debugf("[Slack] Command output: %s", string(output))
-
-	return nil
-}
-
-// postToWebhook sends the message to Slack over HTTP.
-func (s *SlackNotifier) postToWebhook(ctx context.Context, message string, opts *SlackNotificationOptions) error {
 	if opts == nil {
 		opts = &SlackNotificationOptions{AlertType: SlackAlertGood}
 	}
 
+	// The message goes in the attachment alone. Slack shows a text beside it as
+	// well, which repeated every message.
 	attachment := map[string]interface{}{
 		"color": string(opts.AlertType),
-		"text":  message,
+		"text":  slackText.Replace(message),
+		// What a phone notification shows.
+		"fallback": message,
 	}
 	var fields []map[string]interface{}
 	for name, value := range opts.ExtraFields {
@@ -199,7 +122,7 @@ func (s *SlackNotifier) postToWebhook(ctx context.Context, message string, opts 
 
 	payload := map[string]interface{}{
 		"username":    s.username,
-		"text":        message,
+		"icon_emoji":  ":hammer_and_wrench:",
 		"attachments": []interface{}{attachment},
 	}
 	if s.channel != "" {

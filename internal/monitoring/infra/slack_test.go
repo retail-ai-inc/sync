@@ -130,7 +130,7 @@ func TestTheDailyReportIsOneMessage(t *testing.T) {
 		"Different: 1\n• Task 7: shop.orders → dr.orders (source 100, target 90, difference 10)\n\n" +
 		"Could not be counted: 1\n• Task 7: shop.broken → dr.broken (source 5, target failed)\n\n" +
 		"Matching: 2 of 4"
-	if text, _ := payload["text"].(string); text != want {
+	if text := payload["attachments"].([]interface{})[0].(map[string]interface{})["text"]; text != want {
 		t.Errorf("message = %q, want %q", text, want)
 	}
 	if got := colour(t, payload); got != "warning" {

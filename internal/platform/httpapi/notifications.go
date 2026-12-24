@@ -133,8 +133,7 @@ func UpdateNotificationsHandler(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// slackChannel is a name, with or without its sigil, or an ID. cloudbuild.sh
-// puts the value into a JSON document as it is, so nothing else is let through.
+// slackChannel is a name, with or without its sigil, or an ID.
 var slackChannel = regexp.MustCompile(`^[#@]?[\p{L}\p{M}\p{N}_.-]{1,80}$`)
 
 func isWebhook(raw string) bool {
