@@ -81,7 +81,8 @@ func sendReportWhenDue(ctx context.Context, now time.Time, log *logrus.Logger) {
 		return
 	}
 	notifier := slack.NewSlackNotifier(settings.SlackWebhookURL, settings.SlackChannel, log)
-	if !notifier.IsConfigured() {
+	// A process that is stopping leaves the report to the next one.
+	if !notifier.IsConfigured() || ctx.Err() != nil {
 		return
 	}
 	if mine, err := config.ClaimBackupReport(at); err != nil || !mine {
@@ -106,6 +107,9 @@ func sendReportWhenDue(ctx context.Context, now time.Time, log *logrus.Logger) {
 		Title:     title,
 	}); err != nil {
 		log.Warnf("[Backup] Failed to send the backup report to Slack: %v", err)
+		if err := config.ReleaseBackupReport(at); err != nil {
+			log.Warnf("[Backup] The backup report will not be tried again: %v", err)
+		}
 		return
 	}
 	log.Info("[Backup] Backup report sent to Slack")
@@ -143,9 +147,13 @@ func backupReport(at time.Time) (title, text string, alert slack.SlackAlertType,
 	var missed []string
 	for _, job := range jobs {
 		// The error is about credentials or an unreadable document. The scheduler
-		// reports it, and does not run such a job.
+		// does not run such a job, nor one whose schedule it cannot use.
 		jobConfig, err := job.Config()
 		names[job.ID()] = job.DisplayName(jobConfig)
+		if job.Enable() == 1 && (err != nil || jobConfig.Schedule != "") && !usable(jobConfig.Schedule, at) {
+			missed = append(missed, fmt.Sprintf("❌ %s: cannot run, its schedule cannot be read", names[job.ID()]))
+			continue
+		}
 		times := missedTimes(job, jobConfig, runs, from, at)
 		if len(times) == 0 {
 			continue
@@ -221,8 +229,15 @@ func backupReport(at time.Time) (title, text string, alert slack.SlackAlertType,
 	return title, strings.Join(totals, " · ") + "\n" + strings.Join(lists, "\n"), alert, nil
 }
 
-// missedTimes are the times in the window at which a job was due and no run of
-// it began before the next one.
+// usable says whether a schedule names a time that comes round.
+func usable(expression string, now time.Time) bool {
+	schedule, err := domain.ParseSchedule(expression)
+	return err == nil && !schedule.Next(now).IsZero()
+}
+
+// missedTimes are the times at which a job was due and no run of it began
+// before the next one. Runs get startGrace to begin, so the times of the last
+// moments before a report are left to the next report.
 func missedTimes(job domain.BackupJob, jobConfig domain.Config, runs []domain.RunRecord, from, to time.Time) []time.Time {
 	if job.Enable() != 1 {
 		return nil
@@ -231,6 +246,7 @@ func missedTimes(job domain.BackupJob, jobConfig domain.Config, runs []domain.Ru
 	if err != nil {
 		return nil
 	}
+	from = from.Add(-startGrace)
 	// Before its last change a job may have been paused, or due at another time.
 	if changed, err := timex.ParseDatabaseTimestamp(job.LastUpdateTime()); err == nil && changed.After(from) {
 		from = changed
@@ -250,7 +266,8 @@ func missedTimes(job domain.BackupJob, jobConfig domain.Config, runs []domain.Ru
 		ran := false
 		for _, run := range runs {
 			// The history holds whole seconds, and so does a schedule.
-			if !run.StartedAt.Before(due) && (next.IsZero() || run.StartedAt.Before(next)) {
+			// One that began after the report is in the next report.
+			if !run.StartedAt.Before(due) && !run.StartedAt.After(to) && (next.IsZero() || run.StartedAt.Before(next)) {
 				ran = true
 				break
 			}

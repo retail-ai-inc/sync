@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -146,12 +148,13 @@ func (s *SlackNotifier) SendNotification(ctx context.Context, message string, op
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.webhookURL, bytes.NewReader(body))
 	if err != nil {
-		return fmt.Errorf("build the Slack request: %w", err)
+		return fmt.Errorf("build the Slack request: %w", withoutURL(err))
 	}
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
+		err = withoutURL(err)
 		s.logger.Errorf("[Slack] Failed to send notification: %v", err)
 		return fmt.Errorf("send the Slack notification: %w", err)
 	}
@@ -223,6 +226,16 @@ func (s *SlackNotifier) SendBackupStatus(ctx context.Context, backupType, tableN
 		AlertType: SlackAlertGood,
 		Trigger:   fmt.Sprintf("%s-backup", strings.ToLower(backupType)),
 	})
+}
+
+// withoutURL drops the address from an error of net/http. The webhook is a
+// credential, and these errors end up in the log.
+func withoutURL(err error) error {
+	var failed *url.Error
+	if errors.As(err, &failed) {
+		return failed.Err
+	}
+	return err
 }
 
 // FirstLines joins as many lines as a message has room for. Slack cuts a long

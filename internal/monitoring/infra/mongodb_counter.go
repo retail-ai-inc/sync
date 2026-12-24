@@ -253,12 +253,9 @@ func getMongoDBActiveChangeStreams(ctx context.Context, client *mongo.Client) ([
 func LogYesterdayMongoDBVolume(ctx context.Context, sc config.SyncConfig, log *logrus.Logger,
 	yesterdayStart, yesterdayEnd time.Time) (counts []DailyCount) {
 	srcClient, tgtClient, disconnect, ok := connectBothMongo(ctx, sc, log, " for daily summary")
-	if !ok {
-		// The reason is in the log. Left out of the report, the task would look
-		// like one with nothing to count.
-		return []DailyCount{{TaskID: sc.ID, Source: "source", Target: "target", SourceCount: -1, TargetCount: -1}}
+	if ok {
+		defer disconnect()
 	}
-	defer disconnect()
 
 	dbType := strings.ToUpper(sc.Type)
 	srcDBName := dsn.GetDatabaseName(sc.Type, sc.SourceConnection)
@@ -288,6 +285,15 @@ func LogYesterdayMongoDBVolume(ctx context.Context, sc config.SyncConfig, log *l
 			}
 
 			if !hasDateRangeCondition {
+				continue
+			}
+			if !ok {
+				// The reason is in the log.
+				counts = append(counts, DailyCount{
+					TaskID: sc.ID,
+					Source: srcDBName + "." + tblMap.SourceTable, Target: tgtDBName + "." + tblMap.TargetTable,
+					SourceCount: -1, TargetCount: -1,
+				})
 				continue
 			}
 

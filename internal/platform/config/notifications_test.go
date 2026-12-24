@@ -127,3 +127,30 @@ func TestABackupReportIsClaimedOnce(t *testing.T) {
 		t.Error("saving did not mark the reports until now, and only those")
 	}
 }
+
+func TestSavingAnotherSettingKeepsAReportThatIsDue(t *testing.T) {
+	t.Setenv("SYNC_DB_PATH", filepath.Join(t.TempDir(), "sync.db"))
+	settings := Notifications{BackupReport: true, BackupReportTime: "07:00"}
+	save := func() {
+		t.Helper()
+		if err := SaveNotifications(settings); err != nil {
+			t.Fatal(err)
+		}
+	}
+	save()
+	db, err := sqlite.OpenSQLiteDB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`UPDATE config_global SET backup_report_last = '2026-01-01 00:00:00'`); err != nil {
+		t.Fatal(err)
+	}
+
+	due := time.Now().Add(-time.Minute)
+	settings.SlackChannel = "#ops"
+	save()
+	if mine, err := ClaimBackupReport(due); err != nil || !mine {
+		t.Errorf("a new channel dropped the report that was due: %v, %v", mine, err)
+	}
+}

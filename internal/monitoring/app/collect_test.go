@@ -118,7 +118,7 @@ func TestTheDailySummarySaysWhatItLeftOut(t *testing.T) {
 		{ID: 5, Type: "mongodb", Enable: false}, // disabled, so skipped entirely
 	}}
 
-	logYesterdayDataVolume(context.Background(), cfg.SyncConfigs, log)
+	logYesterdayDataVolume(context.Background(), time.Now(), cfg.SyncConfigs, log)
 
 	out := buf.String()
 	if strings.Contains(out, "Daily summary completed") {

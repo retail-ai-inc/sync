@@ -84,8 +84,8 @@ func LoadNotifications() (Notifications, error) {
 // SaveNotifications writes them back, encrypting the webhook when a key is set.
 // A running process takes them up at its next configuration reload.
 //
-// It also marks every backup report until now as dealt with. Turning the report
-// on just after its time would otherwise send one at once.
+// Turning the backup report on, or moving it, also marks every report until now
+// as dealt with. One whose time has just passed would otherwise be sent at once.
 func SaveNotifications(n Notifications) error {
 	webhook, err := secret.Default.Seal(n.SlackWebhookURL)
 	if err != nil {
@@ -100,8 +100,11 @@ func SaveNotifications(n Notifications) error {
 
 	if _, err := db.Exec(`UPDATE config_global SET enable_table_row_count_monitoring = ?,
 		daily_report_enabled = ?, daily_report_time = ?, backup_report_enabled = ?, backup_report_time = ?,
-		backup_report_last = ?, slackWebhookURL = ?, slackChannel = ? WHERE id = 1`,
+		backup_report_last = CASE WHEN backup_report_enabled < ? OR backup_report_time <> ?
+			THEN MAX(COALESCE(backup_report_last, ''), ?) ELSE backup_report_last END,
+		slackWebhookURL = ?, slackChannel = ? WHERE id = 1`,
 		boolToInt(n.RowCountMonitoring), boolToInt(n.DailyReport), n.DailyReportTime,
+		boolToInt(n.BackupReport), n.BackupReportTime,
 		boolToInt(n.BackupReport), n.BackupReportTime, time.Now().UTC().Format(storedTime),
 		webhook, n.SlackChannel); err != nil {
 		return fmt.Errorf("write the notification settings: %w", err)
@@ -127,4 +130,20 @@ func ClaimBackupReport(at time.Time) (bool, error) {
 	}
 	changed, err := result.RowsAffected()
 	return changed == 1, err
+}
+
+// ReleaseBackupReport undoes a claim, so that a report that could not be sent
+// is tried again.
+func ReleaseBackupReport(at time.Time) error {
+	db, err := sqlite.OpenSQLiteDB()
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+
+	if _, err := db.Exec(`UPDATE config_global SET backup_report_last = ? WHERE id = 1 AND backup_report_last = ?`,
+		at.Add(-time.Second).UTC().Format(storedTime), at.UTC().Format(storedTime)); err != nil {
+		return fmt.Errorf("release the backup report: %w", err)
+	}
+	return nil
 }

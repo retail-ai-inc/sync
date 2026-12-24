@@ -199,3 +199,18 @@ func TestAWebhookThatRefusesIsReported(t *testing.T) {
 
 	awaitLog(t, out, "Failed to send the daily report")
 }
+
+func TestATaskThatCannotConnectNamesItsTables(t *testing.T) {
+	logger, _ := captureBackgroundLog()
+	table := func(name, operator string) config.TableMapping {
+		return config.TableMapping{SourceTable: name, TargetTable: name, CountQuery: map[string]interface{}{
+			"conditions": []map[string]interface{}{{"field": "created_at", "operator": operator, "value": "daily"}}}}
+	}
+	counts := LogYesterdayMongoDBVolume(context.Background(), config.SyncConfig{
+		ID: 3, Type: "mongodb", SourceConnection: "mongodb://127.0.0.1:1/shop", TargetConnection: "nonsense://h/dr",
+		Mappings: []config.DatabaseMapping{{Tables: []config.TableMapping{table("orders", "dateRange"), table("users", "=")}}},
+	}, logger, reportedDay, reportedDay)
+	if len(counts) != 1 || counts[0].Source != "shop.orders" || !counts[0].failed() {
+		t.Errorf("reported %+v, want the one table that has a date condition", counts)
+	}
+}

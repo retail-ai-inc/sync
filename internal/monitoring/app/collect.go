@@ -50,7 +50,7 @@ func StartRowCountMonitoring(ctx context.Context, cfg *config.Config, log *logru
 					return
 				case <-time.After(durationUntilRun):
 					// Run daily summary for dateRange tables
-					logYesterdayDataVolume(ctx, tasks(), log)
+					logYesterdayDataVolume(ctx, nextRunTime, tasks(), log)
 				}
 			}
 		}
@@ -109,17 +109,12 @@ func nextDailyReport(now time.Time, hour, minute int) time.Time {
 	return next
 }
 
-func logYesterdayDataVolume(ctx context.Context, tasks []config.SyncConfig, log *logrus.Logger) {
+// logYesterdayDataVolume counts the day before a time. That is the time the
+// summary was due, because the timer can fire a moment before the clock gets there.
+func logYesterdayDataVolume(ctx context.Context, due time.Time, tasks []config.SyncConfig, log *logrus.Logger) {
 	log.Infof("[Monitor] Starting daily summary for yesterday's data volume...")
 
-	jst, err := time.LoadLocation("Asia/Tokyo")
-	if err != nil {
-		log.Warnf("[Monitor] Failed to load JST timezone: %v, falling back to local time", err)
-		jst = time.Local
-	}
-
-	now := time.Now().In(jst)
-	yesterday := now.AddDate(0, 0, -1)
+	yesterday, jst := due.AddDate(0, 0, -1), due.Location()
 	yesterdayStart := time.Date(yesterday.Year(), yesterday.Month(), yesterday.Day(), 0, 0, 0, 0, jst)
 	yesterdayEnd := time.Date(yesterday.Year(), yesterday.Month(), yesterday.Day(), 23, 59, 59, 999999999, jst)
 

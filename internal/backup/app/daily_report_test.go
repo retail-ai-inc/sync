@@ -121,11 +121,11 @@ func TestAJobThatRunsAllDayTakesOneLine(t *testing.T) {
 	inTokyo(t)
 	db := useTempJobDB(t)
 	id := insertJob(t, db, 1, `{"name":"orders","schedule":"0 * * * *"}`)
-	for start := tokyo("2026-12-23 08:00"); !start.After(tokyo("2026-12-24 06:00")); start = start.Add(time.Hour) {
+	for start := tokyo("2026-12-23 07:00"); !start.After(tokyo("2026-12-24 06:00")); start = start.Add(time.Hour) {
 		ran(t, id, start.Format("2006-01-02 15:04"), domain.RunCompleted, "", domain.TableRows{Table: "orders", Rows: 5})
 	}
 	got, alert := reportAt(t, "2026-12-24 07:00")
-	if !strings.Contains(got, "Completed: 23\n✅ orders, 23 runs, the last at 06:00: 5 rows, 2.0 KB") || strings.Count(got, "\n") != 2 {
+	if !strings.Contains(got, "Completed: 24\n✅ orders, 24 runs, the last at 06:00: 5 rows, 2.0 KB") || strings.Count(got, "\n") != 2 {
 		t.Errorf("the report is\n%s", got)
 	}
 	if alert != slack.SlackAlertGood {
@@ -200,5 +200,68 @@ func TestARunIsRecordedInTheHistory(t *testing.T) {
 	if len(runs) != 1 || runs[0].BackupID != int(id) || runs[0].Status != domain.RunFailed ||
 		runs[0].Message == "" || runs[0].FinishedAt.IsZero() {
 		t.Errorf("the history holds %+v", runs)
+	}
+}
+
+// The minute of the report itself fell between two reports.
+func TestARunDueAtTheTimeOfTheReportIsInTheNextOne(t *testing.T) {
+	inTokyo(t)
+	db := useTempJobDB(t)
+	insertJob(t, db, 1, `{"name":"orders","schedule":"0 7 * * *"}`)
+	if got, _ := reportAt(t, "2026-12-24 07:00"); !strings.Contains(got, "Did not run: 1\n❌ orders 07:00: did not run") {
+		t.Errorf("the report is\n%s", got)
+	}
+}
+
+func TestARunAfterTheReportDoesNotHideAMissedOne(t *testing.T) {
+	inTokyo(t)
+	db := useTempJobDB(t)
+	id := insertJob(t, db, 1, `{"name":"orders","schedule":"0 3 * * *"}`)
+	ran(t, id, "2026-12-24 07:10", domain.RunCompleted, "")
+	if got, _ := reportAt(t, "2026-12-24 07:00"); !strings.Contains(got, "❌ orders 03:00: did not run") {
+		t.Errorf("the report is\n%s", got)
+	}
+}
+
+func TestAJobThatCannotRunIsReported(t *testing.T) {
+	inTokyo(t)
+	db := useTempJobDB(t)
+	insertJob(t, db, 1, `{"name":`)
+	insertJob(t, db, 1, `{"name":"never","schedule":"0 0 30 2 *"}`)
+	insertJob(t, db, 1, `{"name":"by hand"}`)
+	insertJob(t, db, 0, `{"name":"paused","schedule":"nonsense"}`)
+	got, alert := reportAt(t, "2026-12-24 07:00")
+	if strings.Count(got, "cannot run") != 2 || !strings.Contains(got, "❌ never: cannot run") || alert != slack.SlackAlertWarning {
+		t.Errorf("the report is\n%s", got)
+	}
+}
+
+func TestAReportThatCouldNotBeSentIsTriedAgain(t *testing.T) {
+	db := useTempJobDB(t)
+	insertJob(t, db, 1, `{"name":"orders","schedule":"0 1 * * *"}`)
+	status, posted := http.StatusInternalServerError, 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		posted++
+		w.WriteHeader(status)
+	}))
+	defer server.Close()
+	log := logrus.New()
+	log.SetOutput(io.Discard)
+	if err := config.SaveNotifications(config.Notifications{
+		BackupReport: true, BackupReportTime: "07:00", SlackWebhookURL: server.URL,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	at := tokyo(time.Now().In(japan).AddDate(0, 0, 2).Format("2006-01-02 ") + "07:01")
+
+	stopping, stop := context.WithCancel(context.Background())
+	stop()
+	sendReportWhenDue(stopping, at, log)
+	sendReportWhenDue(context.Background(), at, log)
+	status = http.StatusOK
+	sendReportWhenDue(context.Background(), at, log)
+	sendReportWhenDue(context.Background(), at, log)
+	if posted != 2 {
+		t.Errorf("posted %d times, want the refused one and one more", posted)
 	}
 }

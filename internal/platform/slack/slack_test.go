@@ -1,6 +1,7 @@
 package slack
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -223,5 +224,18 @@ func TestSendHelpersFormatTheirMessages(t *testing.T) {
 				t.Errorf("message does not contain %q (got: %q)", tc.want, text)
 			}
 		})
+	}
+}
+
+// The errors of net/http quote the address, and this one is a credential.
+func TestTheWebhookIsNotInAnError(t *testing.T) {
+	var out bytes.Buffer
+	log := logrus.New()
+	log.SetOutput(&out)
+	for _, webhook := range []string{"https://127.0.0.1:1/services/SECRET", "https://host/\x7fSECRET"} {
+		err := NewSlackNotifier(webhook, "", log).SendNotification(context.Background(), "hello", nil)
+		if err == nil || strings.Contains(err.Error()+out.String(), "SECRET") {
+			t.Errorf("the error is %v, the log %s", err, out.String())
+		}
 	}
 }
