@@ -7,6 +7,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"github.com/retail-ai-inc/sync/internal/platform/secret"
 
 	"github.com/retail-ai-inc/sync/internal/backup/domain"
 	"github.com/retail-ai-inc/sync/internal/platform/sqlite"
@@ -37,6 +39,10 @@ func (f *Fault) Error() string { return f.Stage + ": " + f.Err.Error() }
 func (f *Fault) Unwrap() error { return f.Err }
 
 func faultAt(stage string, err error) *Fault { return &Fault{Stage: stage, Err: err} }
+
+// ErrUnreadableCredentials allows an operator to replace credentials that can
+// no longer be decrypted, while every credential-consuming caller fails closed.
+var ErrUnreadableCredentials = errors.New("stored backup credentials cannot be decrypted")
 
 // ErrNoSuchJob means the id names no row. The endpoints answer with a 200 and
 // success:false rather than a 404.
@@ -83,7 +89,12 @@ ORDER BY id ASC
 			&outcome.At, &outcome.Status, &outcome.Message); err != nil {
 			return nil, faultAt(StageScan, err)
 		}
+		opened, configErr := secret.OpenBackupConfig(cfgJSON)
+		if configErr == nil {
+			cfgJSON = opened
+		}
 		job := domain.NewBackupJob(id, enableInt, lastUpdate, lastBackup, nextBackup, cfgJSON)
+		job.SetConfigurationError(configErr)
 		job.SetLastRun(outcome)
 		jobs = append(jobs, job)
 	}
@@ -100,11 +111,18 @@ func InsertJob(enable int, now, nextBackup string, config domain.Config) (int64,
 	}
 	defer db.Close()
 
-	cfgBytes, _ := json.Marshal(config)
+	cfgBytes, err := json.Marshal(config)
+	if err != nil {
+		return 0, faultAt(StageInsert, err)
+	}
+	stored, err := secret.SealBackupConfig(string(cfgBytes))
+	if err != nil {
+		return 0, faultAt(StageInsert, err)
+	}
 	res, err := db.Exec(`
 INSERT INTO backup_tasks(enable, last_update_time, last_backup_time, next_backup_time, config_json)
 VALUES(?, ?, ?, ?, ?)
-`, enable, now, "", nextBackup, string(cfgBytes))
+`, enable, now, "", nextBackup, stored)
 	if err != nil {
 		return 0, faultAt(StageInsert, err)
 	}
@@ -125,7 +143,13 @@ func ReadJobRow(id string) (configJSON string, enable int, err error) {
 		Scan(&configJSON, &enable); err != nil {
 		return "", 0, faultAt(StageFetchConfig, err)
 	}
-	return configJSON, enable, nil
+	opened, err := secret.OpenBackupConfig(configJSON)
+	if err != nil {
+		// Metadata may still be used for an explicit credential replacement. All
+		// callers must handle the error before using any stored credentials.
+		return configJSON, enable, faultAt(StageFetchConfig, fmt.Errorf("%w: %v", ErrUnreadableCredentials, err))
+	}
+	return opened, enable, nil
 }
 
 // UpdateJob replaces a job's configuration. It reports ErrNoSuchJob when the id
@@ -137,14 +161,21 @@ func UpdateJob(id, now, nextBackup string, config domain.Config) error {
 	}
 	defer db.Close()
 
-	cfgBytes, _ := json.Marshal(config)
+	cfgBytes, err := json.Marshal(config)
+	if err != nil {
+		return faultAt(StageUpdate, err)
+	}
+	stored, err := secret.SealBackupConfig(string(cfgBytes))
+	if err != nil {
+		return faultAt(StageUpdate, err)
+	}
 	res, err := db.Exec(`
 UPDATE backup_tasks
 SET last_update_time=?,
     next_backup_time=?,
     config_json=?
 WHERE id=?
-`, now, nextBackup, string(cfgBytes), id)
+`, now, nextBackup, stored, id)
 	if err != nil {
 		return faultAt(StageUpdate, err)
 	}

@@ -1,10 +1,14 @@
 package app
 
 import (
+	"errors"
 	"github.com/retail-ai-inc/sync/internal/backup/domain"
 	"github.com/retail-ai-inc/sync/internal/backup/infra"
 	"github.com/retail-ai-inc/sync/internal/platform/httpx"
+	"github.com/retail-ai-inc/sync/internal/platform/secret"
 	"github.com/sirupsen/logrus"
+	"net/url"
+	"strings"
 )
 
 // nextRunTime is the stored "next run" column. A schedule that cannot be read
@@ -36,6 +40,8 @@ func CreateJob(req domain.Request) (id int64, name, status string, err error) {
 	return newID, req.Name, status, nil
 }
 
+var ErrCredentialReplacementRequired = errors.New("stored credentials cannot be decrypted; replace credential placeholders with new values")
+
 // UpdateJob replaces a job's configuration. The status and, when the request
 // omits it, the name are carried over from the stored document; everything
 // else comes from the request, because an update replaces the configuration
@@ -46,11 +52,25 @@ func UpdateJob(id string, req domain.Request) error {
 	}
 
 	configJSON, enable, err := infra.ReadJobRow(id)
-	if err != nil {
+	if err != nil && !errors.Is(err, infra.ErrUnreadableCredentials) {
 		return err
 	}
-
 	oldConfig := domain.ParseStoredConfig(configJSON)
+	if err != nil {
+		// Unreadable values cannot be carried forward. Allow the administrator to
+		// replace them, but refuse placeholders or ciphertext copied from storage.
+		for _, connection := range []map[string]interface{}{req.Database, req.Destination} {
+			for _, field := range []string{"password", "url", "serviceAccount"} {
+				value, _ := connection[field].(string)
+				decoded, _ := url.QueryUnescape(value)
+				if strings.Contains(decoded, domain.RedactedPassword) || secret.IsSealed(value) {
+					return ErrCredentialReplacementRequired
+				}
+			}
+		}
+		delete(oldConfig, "database")
+		delete(oldConfig, "destination")
+	}
 	// An edit that did not touch the password sends back the mask the list
 	// endpoint handed out, and saving that would leave the job authenticating
 	// with "********".

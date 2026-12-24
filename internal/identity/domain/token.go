@@ -58,19 +58,32 @@ type tokenClaims struct {
 	Username  string `json:"u"`
 	Access    string `json:"a"`
 	ExpiresAt int64  `json:"e"`
+	Version   int64  `json:"v"`
+	ID        string `json:"j"`
 }
 
 func GenerateUserToken(username, accessLevel string) string {
-	return generateUserTokenAt(username, accessLevel, time.Now().Add(TokenTTL))
+	return GenerateUserSessionToken(username, accessLevel, 0)
+}
+
+// GenerateUserSessionToken binds a login to the account's current session version.
+func GenerateUserSessionToken(username, accessLevel string, version int64) string {
+	return generateSessionTokenAt(username, accessLevel, version, time.Now().Add(TokenTTL))
 }
 
 // generateUserTokenAt mints a token with an explicit expiry, so the expiry
 // behaviour can be exercised without waiting for it.
 func generateUserTokenAt(username, accessLevel string, expiry time.Time) string {
+	return generateSessionTokenAt(username, accessLevel, 0, expiry)
+}
+
+func generateSessionTokenAt(username, accessLevel string, version int64, expiry time.Time) string {
 	payload, err := json.Marshal(tokenClaims{
 		Username:  username,
 		Access:    accessLevel,
 		ExpiresAt: expiry.Unix(),
+		Version:   version,
+		ID:        rand.Text(),
 	})
 	if err != nil {
 		return ""
@@ -89,26 +102,32 @@ func sign(encodedPayload string) string {
 // at all. A token whose signature does not verify, whose payload cannot be read,
 // or whose expiry has passed proves nothing.
 func ParseUserToken(token string) (username, accessLevel string, ok bool) {
+	username, accessLevel, _, _, ok = ParseUserSessionToken(token)
+	return
+}
+
+// ParseUserSessionToken also returns the session version and expiry for revocation.
+func ParseUserSessionToken(token string) (username, accessLevel string, version, expiry int64, ok bool) {
 	encoded, signature, found := strings.Cut(token, ".")
 	if !found {
-		return "", "", false
+		return "", "", 0, 0, false
 	}
 	if !hmac.Equal([]byte(signature), []byte(sign(encoded))) {
-		return "", "", false
+		return "", "", 0, 0, false
 	}
 
 	payload, err := base64.RawURLEncoding.DecodeString(encoded)
 	if err != nil {
-		return "", "", false
+		return "", "", 0, 0, false
 	}
 	var claims tokenClaims
 	if err := json.Unmarshal(payload, &claims); err != nil {
-		return "", "", false
+		return "", "", 0, 0, false
 	}
 	if time.Now().Unix() >= claims.ExpiresAt {
-		return "", "", false
+		return "", "", 0, 0, false
 	}
-	return claims.Username, claims.Access, true
+	return claims.Username, claims.Access, claims.Version, claims.ExpiresAt, true
 }
 
 // ExtractTokenFromHeader extracts token from HTTP request header.

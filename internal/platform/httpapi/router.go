@@ -36,6 +36,7 @@ func NewRouter() http.Handler {
 	dbinspect.StoredBackupPassword = backupapp.StoredJobPassword
 
 	r := chi.NewRouter()
+	r.Use(limitRequestBody)
 
 	// 1) Public: what a caller with no token legitimately needs.
 	r.Post("/login", identityhttp.AuthLoginHandler)

@@ -146,7 +146,7 @@ var publicRoutes = map[string]bool{
 	"GET /oauth/{provider}/config": true,
 }
 
-// NewRouter registers no middleware at all: there is no authentication.
+// All routes have a body limit; protected routes also have access checks.
 func TestEveryRouteIsCoveredByTheAccessRules(t *testing.T) {
 	r, ok := NewRouter().(chi.Routes)
 	if !ok {
@@ -157,12 +157,12 @@ func TestEveryRouteIsCoveredByTheAccessRules(t *testing.T) {
 	err := chi.Walk(r, func(method, route string, _ http.Handler, mw ...func(http.Handler) http.Handler) error {
 		name := method + " " + route
 		if publicRoutes[name] {
-			if len(mw) > 0 {
+			if len(mw) != 1 {
 				uncovered = append(uncovered, fmt.Sprintf("%s is public but carries %d middleware", name, len(mw)))
 			}
 			return nil
 		}
-		if len(mw) == 0 {
+		if len(mw) < 2 {
 			uncovered = append(uncovered, fmt.Sprintf("%s carries no middleware", name))
 		}
 		return nil
@@ -186,10 +186,10 @@ func TestEveryRouteIsInAnAccessTableWithItsGroupsMiddleware(t *testing.T) {
 
 	middleware := map[string]int{}
 	for _, route := range readRoutes {
-		middleware[route.method+" "+route.path] = 1
+		middleware[route.method+" "+route.path] = 2
 	}
 	for _, route := range adminRoutes {
-		middleware[route.method+" "+route.path] = 3
+		middleware[route.method+" "+route.path] = 4
 	}
 
 	err := chi.Walk(r, func(method, route string, _ http.Handler, mw ...func(http.Handler) http.Handler) error {

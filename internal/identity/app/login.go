@@ -14,28 +14,40 @@ import (
 // changed who a concurrent request was treated as; the token the caller gets
 // back is the whole of the identity now.
 func Login(username, password string) (ok bool, access, token string, err error) {
-	valid, userAccess, err := infra.ValidateUser(username, password)
+	valid, userAccess, version, err := infra.AuthenticateUser(username, password)
 	if err != nil {
 		return false, "", "", err
 	}
 	if !valid {
 		return false, domain.AccessGuest, "", nil
 	}
-	return true, userAccess, domain.GenerateUserToken(username, userAccess), nil
+	return true, userAccess, domain.GenerateUserSessionToken(username, userAccess, version), nil
 }
 
-// Logout is what the client calls when it discards its token. There is no
-// server-side session to end: the token is the identity, and it expires by
-// itself. It used to clear the one session the whole process shared, which
-// signed everybody out.
-func Logout() {}
+// Logout revokes only the supplied session. Revocation survives process restarts.
+func Logout(token string) error {
+	_, _, _, expiry, ok := domain.ParseUserSessionToken(token)
+	if !ok {
+		return nil
+	}
+	return infra.RevokeToken(token, expiry)
+}
+
+func issueUserToken(username, access string) (string, error) {
+	user, err := infra.GetUserByUsername(username)
+	if err != nil {
+		return "", err
+	}
+	version, _ := user["sessionVersion"].(int64)
+	return domain.GenerateUserSessionToken(username, access, version), nil
+}
 
 // ValidateUserToken reports whether a token proves an identity the store still
 // recognises, and for whom. The token itself names the user now, so the store
 // is consulted once rather than being scanned for a user whose derived token
 // happens to match.
 func ValidateUserToken(token string) (bool, string, string) {
-	username, access, ok := domain.ParseUserToken(token)
+	username, access, version, _, ok := domain.ParseUserSessionToken(token)
 	if !ok {
 		return false, "", ""
 	}
@@ -45,6 +57,13 @@ func ValidateUserToken(token string) (bool, string, string) {
 		return false, "", ""
 	}
 	if status, _ := user["status"].(string); domain.IsDeactivated(status) {
+		return false, "", ""
+	}
+	if current, _ := user["sessionVersion"].(int64); current != version {
+		return false, "", ""
+	}
+	revoked, err := infra.TokenRevoked(token)
+	if err != nil || revoked {
 		return false, "", ""
 	}
 	stored, _ := user["access"].(string)
@@ -118,6 +137,7 @@ const (
 	msgUserInfoRequest = "Failed to get Google user information"
 	msgUserInfoDecode  = "Failed to parse Google user information"
 	msgVerifyAccount   = "Failed to verify user account status"
+	msgAccountPending  = "Your account is awaiting administrator activation. Please contact your system administrator."
 	msgAccountInactive = "Your account has been deactivated. Please contact your system administrator for assistance."
 	msgSaveUserPrefix  = "Failed to save user information: "
 )
@@ -139,6 +159,10 @@ func GoogleLogin(code string) (authority, token, errorMessage string) {
 	config, err := infra.GetAuthConfig(domain.ProviderGoogle)
 	if err != nil {
 		return "", "", msgNoConfig
+	}
+
+	if enabled, _ := config[domain.FieldEnabled].(bool); !enabled {
+		return "", "", "Google sign-in is disabled"
 	}
 
 	creds, missing := domain.ReadOAuthCredentials(config)
@@ -176,9 +200,16 @@ func GoogleLogin(code string) (authority, token, errorMessage string) {
 	if err != nil {
 		return "", "", msgVerifyAccount
 	}
+	if pending, _ := user["activationPending"].(bool); pending {
+		return "", "", msgAccountPending
+	}
 	if status, ok := user["status"].(string); ok && domain.IsDeactivated(status) {
 		return "", "", msgAccountInactive
 	}
 
-	return userAccess, domain.GenerateUserToken(username, userAccess), ""
+	token, err = issueUserToken(username, userAccess)
+	if err != nil {
+		return "", "", msgVerifyAccount
+	}
+	return userAccess, token, ""
 }

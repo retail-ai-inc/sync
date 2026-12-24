@@ -33,7 +33,10 @@ POD=$(kubectl --context "$CONTEXT" -n "$NAMESPACE" get pods -l app=sync \
 SECRET=$(kubectl --context "$CONTEXT" -n "$NAMESPACE" exec "$POD" -- \
         sh -c 'printf "%s" "$SYNC_TOKEN_SECRET"')
 
-TOKEN=$(cd "$(dirname "$0")/.." && SYNC_TOKEN_SECRET="$SECRET" go run ./scripts/mint admin admin)
+SESSION_VERSION=$(kubectl --context "$CONTEXT" -n "$NAMESPACE" exec "$POD" -- \
+        sh -c 'sqlite3 "${SYNC_DB_PATH:-/mnt/state/sync.db}" "SELECT session_version FROM users WHERE username = '\''admin'\'';"')
+
+TOKEN=$(cd "$(dirname "$0")/.." && SYNC_TOKEN_SECRET="$SECRET" go run ./scripts/mint admin admin "$SESSION_VERSION")
 
 curl -s --max-time 900 -H "Authorization: Bearer $TOKEN" \
      "http://localhost:$PORT/api/sync/$TASK/rowcounts" \

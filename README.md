@@ -185,6 +185,33 @@ row already in it, which meant one published password worked on every
 deployment. That file is no longer tracked; a clone no longer carries anybody's
 credentials, and neither does it carry their task configuration.
 
+### Sign-in and credential security
+
+Google sign-in must be enabled in the OAuth settings. New Google accounts are
+created inactive: an administrator must activate them in the user directory
+before they can sign in. Disabling Google sign-in blocks subsequent code
+exchanges, including direct calls to the callback API.
+
+Changing a password invalidates all tokens issued for that account. Logging out
+revokes the supplied bearer token; other sessions remain signed in. Revocations
+are stored in the control database and survive restarts.
+
+With `SYNC_CONFIG_KEY` configured, backup passwords, connection URLs and service
+account credentials are encrypted in the configuration store. Existing backup
+records are migrated on first open after an upgrade. Keep that key available
+for scheduled backups; jobs with unreadable credentials are skipped and logged
+individually, while healthy jobs continue. The backup list keeps affected jobs
+visible with a `configurationError` and omits their credential containers so
+operators can repair them.
+Migration protects the live records, but old database pages, snapshots and copies
+may still hold earlier plaintext credentials. Retire those copies and rotate
+credentials that may have been exposed.
+
+The control database and its journal files use owner-only permissions (`0600`);
+new state directories use `0700`. Existing database file permissions are tightened
+on open. API request bodies are limited to 1 MiB and larger requests receive 413.
+Build with Go 1.27.5 or later to include the standard-library security fixes.
+
 ### Where the state lives
 
 Two different kinds of state, with different durability requirements:

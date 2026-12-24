@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/retail-ai-inc/sync/internal/platform/dsn"
 )
 
 // Config is a backup job's configuration as stored in the config_json column.
@@ -115,13 +117,14 @@ const (
 // column is a DATETIME the endpoints hand to the JST converter verbatim, and
 // parsing them here would change what an unparseable value does.
 type BackupJob struct {
-	id             int
-	enable         int
-	lastUpdateTime string
-	lastBackupTime string
-	nextBackupTime string
-	configJSON     string
-	lastRun        RunOutcome
+	id                 int
+	enable             int
+	lastUpdateTime     string
+	lastBackupTime     string
+	nextBackupTime     string
+	configJSON         string
+	lastRun            RunOutcome
+	configurationError error
 }
 
 func NewBackupJob(id, enable int, lastUpdate, lastBackup, nextBackup, configJSON string) BackupJob {
@@ -147,6 +150,11 @@ type RunOutcome struct {
 // after building the job; nothing else writes it.
 func (j *BackupJob) SetLastRun(outcome RunOutcome) { j.lastRun = outcome }
 
+// SetConfigurationError marks a job whose stored credentials cannot be opened.
+// The job stays visible, but Config returns an error so it cannot be scheduled.
+func (j *BackupJob) SetConfigurationError(err error) { j.configurationError = err }
+func (j BackupJob) ConfigurationError() error        { return j.configurationError }
+
 // LastRun reports how the last attempted run went. That is not the same as
 // LastBackupTime, which moves only when a run succeeds: a job whose last run
 // failed keeps the older successful timestamp and reports the failure here.
@@ -162,13 +170,21 @@ func (j BackupJob) ConfigJSON() string        { return j.configJSON }
 // Config parses the stored configuration. A document that will not parse
 // yields a zero Config and an error; the list endpoint logs the error and
 // carries on with the zero value, which is why a corrupt row is served as a
-// job with no name and no schedule rather than as a failure.
+// job with no name and no schedule rather than as a failure. An unreadable
+// credential returns only non-credential metadata and the per-job error.
 func (j BackupJob) Config() (Config, error) {
 	var c Config
 	if j.configJSON == "" {
 		return c, nil
 	}
 	err := json.Unmarshal([]byte(j.configJSON), &c)
+	if j.configurationError != nil {
+		// Preserve names and schedules for repair, but never expose unreadable
+		// credential containers (which may mix sealed and plaintext fields).
+		c.Database = nil
+		c.Destination = nil
+		return c, j.configurationError
+	}
 	return c, err
 }
 
@@ -306,6 +322,14 @@ func nested(stored map[string]interface{}, key string) map[string]interface{} {
 func carryPassword(incoming, stored map[string]interface{}) map[string]interface{} {
 	if incoming == nil {
 		return incoming
+	}
+	if raw, ok := incoming["url"].(string); ok {
+		if old, ok := stored["url"].(string); ok {
+			incoming["url"] = dsn.RestoreRedactedURL(raw, old)
+		}
+	}
+	if account, _ := incoming["serviceAccount"].(string); account == RedactedPassword {
+		incoming["serviceAccount"], _ = stored["serviceAccount"].(string)
 	}
 	text, ok := incoming["password"].(string)
 	if !ok || text != RedactedPassword {

@@ -1,4 +1,4 @@
-FROM golang:1.27-alpine AS builder
+FROM golang:1.27.5-alpine AS builder
 
 # Install the tools that download and unpack the UI. Without curl the download
 # falls back to wget, which does not retry.
