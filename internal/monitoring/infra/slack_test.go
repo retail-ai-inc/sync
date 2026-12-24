@@ -128,9 +128,9 @@ func TestTheDailyReportIsOneMessage(t *testing.T) {
 
 	payload := awaitPost(t, posted)
 	shown := payload["attachments"].([]interface{})[0].(map[string]interface{})
-	const want = "Matching: 2 of 5 tables\n" +
-		"❌ shop.orders (task 7): 1,000 missing (12,480 → 11,480)\n❌ shop.visits (task 7): 1 extra (5 → 6)\n" +
-		"❔ shop.broken (task 7): target could not be counted"
+	const want = "2 of 5 tables match\n" +
+		"❌ *shop.orders*: 1,000 rows missing\n❌ *shop.visits*: 1 row extra\n" +
+		"❔ *shop.broken*: could not be counted"
 	if shown["title"] != "⚠️ Daily summary · Aug 21" || shown["text"] != want {
 		t.Errorf("sent %q: %q, want %q", shown["title"], shown["text"], want)
 	}
@@ -148,8 +148,17 @@ func TestTheDailyReportIsOneMessage(t *testing.T) {
 
 func TestADayOnWhichEverythingMatchesIsReportedAsGood(t *testing.T) {
 	title, message, alert := dailyReport(reportedDay, []DailyCount{dailyCount("users", 5, 5)})
-	if alert != "good" || title != "✅ Daily summary · Aug 21" || message != "Matching: 1 of 1 tables" {
+	if alert != "good" || title != "✅ Daily summary · Aug 21" || message != "1 of 1 tables match" {
 		t.Errorf("reported as %s: %q", alert, message)
+	}
+}
+
+func TestTablesOfTheSameNameAreToldApartByTheirTask(t *testing.T) {
+	other := dailyCount("orders", 5, 5)
+	other.TaskID = 8
+	_, message, _ := dailyReport(reportedDay, []DailyCount{dailyCount("orders", 3, 2), other})
+	if !strings.HasSuffix(message, "\n❌ *shop.orders* (task 7): 1 row missing") {
+		t.Errorf("message = %q", message)
 	}
 }
 

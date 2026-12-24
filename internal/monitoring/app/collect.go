@@ -142,7 +142,7 @@ func logYesterdayDataVolume(ctx context.Context, due time.Time, tasks []config.S
 		log.Warn("[Monitor] Stopped during the daily summary, so it was not reported")
 		return
 	}
-	infra.SendDailyReport(ctx, yesterdayStart, counts, log)
+	infra.SendDailyReport(ctx, due, counts, log)
 
 	// "Daily summary completed" used to be printed whatever had happened, and
 	// only MongoDB is implemented — so a MySQL task with a dateRange condition

@@ -30,10 +30,8 @@ const (
 	// startGrace is how long after its time a run may start. The scheduler looks
 	// every scheduleEvery.
 	startGrace = 2 * scheduleEvery
-	// reportLines and reportTables bound the lists, because Slack cuts a long
-	// message short.
-	reportLines  = 20
-	reportTables = 10
+	// reportLines bounds each list, because Slack cuts a long message short.
+	reportLines = 20
 	// separateRuns is how many runs of one job get a line each.
 	separateRuns = 4
 )
@@ -105,6 +103,7 @@ func sendReportWhenDue(ctx context.Context, now time.Time, log *logrus.Logger) {
 	if err := notifier.SendNotification(ctx, message, &slack.SlackNotificationOptions{
 		AlertType: alert,
 		Title:     title,
+		Bold:      true,
 	}); err != nil {
 		log.Warnf("[Backup] Failed to send the backup report to Slack: %v", err)
 		if err := config.ReleaseBackupReport(at); err != nil {
@@ -126,6 +125,14 @@ func lastReportTime(now time.Time, hour, minute int) time.Time {
 	return at
 }
 
+// reportLine is what the report says about one run, or about the times at which
+// one job did not run.
+type reportLine struct {
+	icon, name, times, text string
+	// showTimes is for a line that covers several times.
+	showTimes bool
+}
+
 // backupReport answers the title and the text of the message on the day that
 // ended at a time. They are empty when there is no job and nothing ran.
 func backupReport(at time.Time) (title, text string, alert slack.SlackAlertType, err error) {
@@ -144,25 +151,28 @@ func backupReport(at time.Time) (title, text string, alert slack.SlackAlertType,
 	}
 
 	names := map[int]string{}
-	var missed []string
+	var missed []reportLine
+	due := 0
 	for _, job := range jobs {
 		// The error is about credentials or an unreadable document. The scheduler
 		// does not run such a job, nor one whose schedule it cannot use.
 		jobConfig, err := job.Config()
 		names[job.ID()] = job.DisplayName(jobConfig)
 		if job.Enable() == 1 && (err != nil || jobConfig.Schedule != "") && !usable(jobConfig.Schedule, at) {
-			missed = append(missed, fmt.Sprintf("❌ %s: cannot run, its schedule cannot be read", names[job.ID()]))
+			missed = append(missed, reportLine{icon: "❌", name: names[job.ID()], text: "cannot run, its schedule cannot be read"})
+			due++
 			continue
 		}
 		times := missedTimes(job, jobConfig, runs, from, at)
 		if len(times) == 0 {
 			continue
 		}
-		line := fmt.Sprintf("❌ %s %s: did not run", names[job.ID()], clockTimes(times))
+		line := reportLine{icon: "❌", name: names[job.ID()], times: clockTimes(times), text: "did not run", showTimes: len(times) > 1}
 		if err != nil {
-			line += ", its configuration cannot be read"
+			line.text += ", its configuration cannot be read"
 		}
 		missed = append(missed, line)
+		due += len(times)
 	}
 	name := func(id int) string {
 		if known := names[id]; known != "" {
@@ -171,18 +181,20 @@ func backupReport(at time.Time) (title, text string, alert slack.SlackAlertType,
 		return fmt.Sprintf("Backup Task %d (deleted)", id)
 	}
 
-	var failed, unfinished, running []string
+	var failed, unfinished, running []reportLine
 	var order []int
 	completed, total := map[int][]domain.RunRecord{}, 0
 	for _, run := range runs {
-		line := fmt.Sprintf("%s %s: ", name(run.BackupID), clock(run.StartedAt))
+		line := reportLine{icon: "❌", name: name(run.BackupID), times: clock(run.StartedAt)}
 		switch {
 		case run.StartedAt.After(at):
 		case run.FinishedAt.IsZero() || run.FinishedAt.After(at):
 			if at.Sub(run.StartedAt) > runTimeout {
-				unfinished = append(unfinished, "❌ "+line+"did not finish")
+				line.text = "did not finish"
+				unfinished = append(unfinished, line)
 			} else {
-				running = append(running, "⏳ "+line+"still running")
+				line.icon, line.text = "⏳", "still running"
+				running = append(running, line)
 			}
 		case !run.FinishedAt.After(from):
 		case run.Status == domain.RunCompleted:
@@ -192,10 +204,14 @@ func backupReport(at time.Time) (title, text string, alert slack.SlackAlertType,
 			completed[run.BackupID] = append(completed[run.BackupID], run)
 			total++
 		default:
-			failed = append(failed, "❌ "+line+reason(run.Message))
+			line.text = "failed"
+			if why := reason(run.Message); why != "" {
+				line.text += ", " + why
+			}
+			failed = append(failed, line)
 		}
 	}
-	var done []string
+	var done []reportLine
 	for _, id := range order {
 		done = append(done, completedLines(name(id), completed[id])...)
 	}
@@ -206,27 +222,34 @@ func backupReport(at time.Time) (title, text string, alert slack.SlackAlertType,
 	}
 	title += " Backup report · " + at.In(japan).Format("Jan 2")
 
-	var totals, lists []string
-	for _, list := range []struct {
-		title string
-		count int
-		lines []string
-	}{
-		{"Failed", len(failed), failed},
-		{"Did not run", len(missed), missed},
-		{"Did not finish", len(unfinished), unfinished},
-		{"Still running", len(running), running},
-		{"Completed", total, done},
-	} {
-		if list.count > 0 {
-			totals = append(totals, fmt.Sprintf("%s: %d", list.title, list.count))
-			lists = append(lists, slack.FirstLines(list.lines, reportLines))
-		}
-	}
-	if len(totals) == 0 {
+	due += len(failed) + len(unfinished) + len(running) + total
+	if due == 0 {
 		return title, "No backup was due.", alert, nil
 	}
-	return title, strings.Join(totals, " · ") + "\n" + strings.Join(lists, "\n"), alert, nil
+	sections := [][]reportLine{failed, missed, unfinished, running, done}
+	mentions := map[string]int{}
+	for _, lines := range sections {
+		for _, line := range lines {
+			mentions[line.name]++
+		}
+	}
+	text = fmt.Sprintf("%d of %d backups completed", total, due)
+	for _, lines := range sections {
+		if len(lines) == 0 {
+			continue
+		}
+		shown := make([]string, 0, len(lines))
+		for _, line := range lines {
+			who := slack.Bold(line.name)
+			// The time only tells lines about the same backup apart.
+			if line.times != "" && (line.showTimes || mentions[line.name] > 1) {
+				who += " " + line.times
+			}
+			shown = append(shown, fmt.Sprintf("%s %s: %s", line.icon, who, line.text))
+		}
+		text += "\n" + slack.FirstLines(shown, reportLines)
+	}
+	return title, text, alert, nil
 }
 
 // usable says whether a schedule names a time that comes round.
@@ -285,15 +308,14 @@ func missedTimes(job domain.BackupJob, jobConfig domain.Config, runs []domain.Ru
 
 // completedLines gives each run a line, or one line for all of them when a job
 // runs many times a day.
-func completedLines(name string, runs []domain.RunRecord) []string {
+func completedLines(name string, runs []domain.RunRecord) []reportLine {
 	if len(runs) > separateRuns {
-		last := runs[len(runs)-1]
-		return []string{fmt.Sprintf("✅ %s, %d runs, the last at %s: %s",
-			name, len(runs), clock(last.StartedAt), contents(last))}
+		return []reportLine{{icon: "✅", name: name,
+			text: fmt.Sprintf("%d runs, the last with %s", len(runs), contents(runs[len(runs)-1]))}}
 	}
-	lines := make([]string, 0, len(runs))
+	lines := make([]reportLine, 0, len(runs))
 	for _, run := range runs {
-		lines = append(lines, fmt.Sprintf("✅ %s %s: %s", name, clock(run.StartedAt), contents(run)))
+		lines = append(lines, reportLine{icon: "✅", name: name, times: clock(run.StartedAt), text: contents(run)})
 	}
 	return lines
 }
@@ -304,18 +326,10 @@ func contents(run domain.RunRecord) string {
 		return size + ", rows not counted"
 	}
 	var total int64
-	tables := make([]string, 0, len(run.Tables))
 	for _, table := range run.Tables {
 		total += table.Rows
-		tables = append(tables, fmt.Sprintf("%s %s", table.Table, slack.FormatCount(table.Rows)))
 	}
-	if extra := len(tables) - reportTables; extra > 0 {
-		tables = append(tables[:reportTables], fmt.Sprintf("and %d more", extra))
-	}
-	if len(tables) == 1 {
-		return fmt.Sprintf("%s rows, %s", slack.FormatCount(total), size)
-	}
-	return fmt.Sprintf("%s rows, %s (%s)", slack.FormatCount(total), size, strings.Join(tables, ", "))
+	return slack.FormatRows(total) + ", " + size
 }
 
 func clock(at time.Time) string { return at.In(japan).Format("15:04") }
@@ -336,13 +350,37 @@ func clockTimes(times []time.Time) string {
 // credentials is the user and password part of a URL or of a MySQL address.
 var credentials = regexp.MustCompile(`(\w+://)?[^\s/:@"']+:\S+@`)
 
-// reason shortens an error for a chat message. A failed command repeats its
-// output, which can hold the address it was given.
+// reason is the last part of an error, which is its cause: the parts before it
+// say what was being done. A failed command repeats its output, which can hold
+// the address it was given.
 func reason(message string) string {
 	const limit = 200
-	text := []rune(strings.Join(strings.Fields(credentials.ReplaceAllString(message, "$1***@")), " "))
-	if len(text) > limit {
-		return string(text[:limit]) + "…"
+	text := strings.Join(strings.Fields(credentials.ReplaceAllString(message, "$1***@")), " ")
+	// An exit status explains nothing without the command it is from.
+	if last := lastPart(text); last != "" && !strings.HasPrefix(last, "exit status") {
+		text = last
 	}
-	return string(text)
+	if long := []rune(text); len(long) > limit {
+		return string(long[:limit]) + "…"
+	}
+	return text
+}
+
+// lastPart is what follows the last ": " that is not in brackets, as the one in
+// "Access denied (using password: YES)" is.
+func lastPart(text string) string {
+	depth, start := 0, 0
+	for i := 0; i < len(text); i++ {
+		switch text[i] {
+		case '(':
+			depth++
+		case ')':
+			depth = max(depth-1, 0)
+		case ':':
+			if depth == 0 && strings.HasPrefix(text[i:], ": ") {
+				start = i + 2
+			}
+		}
+	}
+	return text[start:]
 }

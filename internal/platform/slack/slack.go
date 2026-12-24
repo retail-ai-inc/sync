@@ -34,8 +34,11 @@ const (
 
 type SlackNotificationOptions struct {
 	// Title is shown in bold above the message.
-	Title       string
-	AlertType   SlackAlertType
+	Title     string
+	AlertType SlackAlertType
+	// Bold shows what Bold marked in the message in bold. Without it Slack may
+	// take a message literally.
+	Bold        bool
 	BranchName  string
 	Trigger     string
 	CommitURL   string
@@ -46,7 +49,7 @@ func NewSlackNotifier(webhookURL, channel string, logger *logrus.Logger) *SlackN
 	return &SlackNotifier{
 		webhookURL: webhookURL,
 		channel:    channel,
-		username:   "sync-service",
+		username:   "Sync",
 		logger:     logger,
 	}
 }
@@ -98,15 +101,22 @@ func (s *SlackNotifier) SendNotification(ctx context.Context, message string, op
 
 	// The message goes in the attachment alone. Slack shows a text beside it as
 	// well, which repeated every message.
+	plain := message
+	if opts.Bold {
+		plain = strings.ReplaceAll(message, "*", "")
+	}
 	attachment := map[string]interface{}{
 		"color": string(opts.AlertType),
 		"text":  slackText.Replace(message),
 		// What a phone notification shows.
-		"fallback": message,
+		"fallback": plain,
+	}
+	if opts.Bold {
+		attachment["mrkdwn_in"] = []string{"text"}
 	}
 	if opts.Title != "" {
 		attachment["title"] = slackText.Replace(opts.Title)
-		attachment["fallback"] = opts.Title + "\n" + message
+		attachment["fallback"] = opts.Title + "\n" + plain
 	}
 	var fields []map[string]interface{}
 	for name, value := range opts.ExtraFields {
@@ -236,6 +246,18 @@ func withoutURL(err error) error {
 		return failed.Err
 	}
 	return err
+}
+
+// Bold marks a name in a message sent with the Bold option. Slack has no way to
+// escape an asterisk, so one in the name is left out.
+func Bold(name string) string { return "*" + strings.ReplaceAll(name, "*", "") + "*" }
+
+// FormatRows writes a number of rows.
+func FormatRows(n int64) string {
+	if n == 1 {
+		return "1 row"
+	}
+	return FormatCount(n) + " rows"
 }
 
 // FirstLines joins as many lines as a message has room for. Slack cuts a long

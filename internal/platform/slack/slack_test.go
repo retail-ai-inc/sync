@@ -45,6 +45,14 @@ func TestFormatFileSize(t *testing.T) {
 	}
 }
 
+func TestFormatRows(t *testing.T) {
+	for n, want := range map[int64]string{0: "0 rows", 1: "1 row", 1200: "1,200 rows"} {
+		if got := FormatRows(n); got != want {
+			t.Errorf("FormatRows(%d) = %q, want %q", n, got, want)
+		}
+	}
+}
+
 func TestFormatCount(t *testing.T) {
 	for n, want := range map[int64]string{0: "0", 999: "999", 1000: "1,000", 1234567: "1,234,567"} {
 		if got := FormatCount(n); got != want {
@@ -67,8 +75,8 @@ func TestNewSlackNotifierFromConfig(t *testing.T) {
 	if n.webhookURL != "https://hooks.example/x" || n.channel != "#ops" {
 		t.Errorf("webhookURL = %q, channel = %q", n.webhookURL, n.channel)
 	}
-	if n.username != "sync-service" {
-		t.Errorf("username = %q, want sync-service", n.username)
+	if n.username != "Sync" {
+		t.Errorf("username = %q, want Sync", n.username)
 	}
 }
 
@@ -155,7 +163,7 @@ func TestAMessageArrivesOnceAndAsItIs(t *testing.T) {
 	if _, repeated := payload["text"]; repeated {
 		t.Error("the message is sent beside the attachment too, so Slack shows it twice")
 	}
-	if payload["channel"] != "#ops" || payload["username"] != "sync-service" {
+	if payload["channel"] != "#ops" || payload["username"] != "Sync" {
 		t.Errorf("posted %#v", payload)
 	}
 	got := attachment(t, payload)
@@ -165,6 +173,24 @@ func TestAMessageArrivesOnceAndAsItIs(t *testing.T) {
 	}
 	if fields, _ := got["fields"].([]interface{}); len(fields) != 3 {
 		t.Errorf("the fields are %#v", got["fields"])
+	}
+}
+
+func TestNamesAreShownInBoldOnRequest(t *testing.T) {
+	url, sent := posts(t)
+	message := "❌ " + Bold("a*b") + ": 1 < 2"
+	for _, bold := range []bool{true, false} {
+		if err := NewSlackNotifier(url, "", quietLogger()).SendNotification(context.Background(), message,
+			&SlackNotificationOptions{Title: "Report", Bold: bold}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	marked, literal := attachment(t, (*sent)[0]), attachment(t, (*sent)[1])
+	if marked["text"] != "❌ *ab*: 1 &lt; 2" || marked["fallback"] != "Report\n❌ ab: 1 < 2" || marked["mrkdwn_in"] == nil {
+		t.Errorf("in bold the attachment is %#v", marked)
+	}
+	if literal["fallback"] != "Report\n"+message || literal["mrkdwn_in"] != nil {
+		t.Errorf("without it the attachment is %#v", literal)
 	}
 }
 

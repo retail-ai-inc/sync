@@ -28,8 +28,9 @@ func (c DailyCount) differs() bool { return !c.failed() && c.SourceCount != c.Ta
 const dailyReportLines = 20
 
 // SendDailyReport sends one message for the whole day: what differs, what could
-// not be counted, and how many tables match.
-func SendDailyReport(ctx context.Context, day time.Time, counts []DailyCount, log *logrus.Logger) {
+// not be counted, and how many tables match. It is dated the day it is sent, like
+// the backup report, and the counts are of the day before.
+func SendDailyReport(ctx context.Context, sent time.Time, counts []DailyCount, log *logrus.Logger) {
 	if len(counts) == 0 {
 		return
 	}
@@ -43,7 +44,7 @@ func SendDailyReport(ctx context.Context, day time.Time, counts []DailyCount, lo
 		log.Info("[Monitor] The daily report to Slack is turned off")
 		return
 	}
-	title, message, alert := dailyReport(day, counts)
+	title, message, alert := dailyReport(sent, counts)
 	notifier := slack.NewSlackNotifierFromConfig(cfg, log)
 	if !notifier.IsConfigured() {
 		if alert != slack.SlackAlertGood {
@@ -57,6 +58,7 @@ func SendDailyReport(ctx context.Context, day time.Time, counts []DailyCount, lo
 	if err := notifier.SendNotification(ctx, message, &slack.SlackNotificationOptions{
 		AlertType: alert,
 		Title:     title,
+		Bold:      true,
 	}); err != nil {
 		log.Warnf("[Monitor] Failed to send the daily report to Slack: %v", err)
 		return
@@ -64,45 +66,39 @@ func SendDailyReport(ctx context.Context, day time.Time, counts []DailyCount, lo
 	log.Infof("[Monitor] Daily report on %d table(s) sent to Slack", len(counts))
 }
 
-// dailyReport answers the title and the text of the message.
-func dailyReport(day time.Time, counts []DailyCount) (title, text string, alert slack.SlackAlertType) {
+// dailyReport answers the title and the text of the message. A table is named
+// with its task only when another task has a table of that name.
+func dailyReport(sent time.Time, counts []DailyCount) (title, text string, alert slack.SlackAlertType) {
+	tables := map[string]int{}
+	for _, c := range counts {
+		tables[c.Source]++
+	}
 	var differing, failed []string
 	for _, c := range counts {
-		name := fmt.Sprintf("%s (task %d)", c.Source, c.TaskID)
+		name := slack.Bold(c.Source)
+		if tables[c.Source] > 1 {
+			name += fmt.Sprintf(" (task %d)", c.TaskID)
+		}
 		switch {
 		case c.failed():
-			failed = append(failed, fmt.Sprintf("❔ %s: %s could not be counted", name, c.uncounted()))
+			failed = append(failed, fmt.Sprintf("❔ %s: could not be counted", name))
+		case c.TargetCount > c.SourceCount:
+			differing = append(differing, fmt.Sprintf("❌ %s: %s extra", name, slack.FormatRows(c.TargetCount-c.SourceCount)))
 		case c.differs():
-			difference := slack.FormatCount(c.SourceCount-c.TargetCount) + " missing"
-			if c.TargetCount > c.SourceCount {
-				difference = slack.FormatCount(c.TargetCount-c.SourceCount) + " extra"
-			}
-			differing = append(differing, fmt.Sprintf("❌ %s: %s (%s → %s)", name, difference,
-				slack.FormatCount(c.SourceCount), slack.FormatCount(c.TargetCount)))
+			differing = append(differing, fmt.Sprintf("❌ %s: %s missing", name, slack.FormatRows(c.SourceCount-c.TargetCount)))
 		}
 	}
 
-	date := day.Format("Jan 2")
 	matching := len(counts) - len(differing) - len(failed)
-	if matching == len(counts) {
-		return "✅ Daily summary · " + date, fmt.Sprintf("Matching: %d of %d tables", matching, len(counts)), slack.SlackAlertGood
+	title, alert = "✅", slack.SlackAlertGood
+	if matching < len(counts) {
+		title, alert = "⚠️", slack.SlackAlertWarning
 	}
-	sections := []string{fmt.Sprintf("Matching: %d of %d tables", matching, len(counts))}
+	sections := []string{fmt.Sprintf("%d of %d tables match", matching, len(counts))}
 	for _, lines := range [][]string{differing, failed} {
 		if len(lines) > 0 {
 			sections = append(sections, slack.FirstLines(lines, dailyReportLines))
 		}
 	}
-	return "⚠️ Daily summary · " + date, strings.Join(sections, "\n"), slack.SlackAlertWarning
-}
-
-// uncounted names the ends that could not be counted.
-func (c DailyCount) uncounted() string {
-	switch {
-	case c.TargetCount >= 0:
-		return "source"
-	case c.SourceCount >= 0:
-		return "target"
-	}
-	return "source and target"
+	return title + " Daily summary · " + sent.Format("Jan 2"), strings.Join(sections, "\n"), alert
 }

@@ -81,13 +81,13 @@ func TestTheReportCoversTheWholeNight(t *testing.T) {
 
 	got, alert := reportAt(t, "2026-12-24 07:00")
 	want := `⚠️ Backup report · Dec 24
-Failed: 1 · Did not run: 1 · Did not finish: 1 · Still running: 1 · Completed: 2
-❌ users 02:00: mongoexport failed: mongodb://***@db:27017 refused
-❌ stock 03:00: did not run
-❌ logs 04:00: did not finish
-⏳ events 06:00: still running
-✅ Backup Task 99 (deleted) 12:00: 2.0 KB, rows not counted
-✅ orders 01:00: 1,234,567 rows, 2.0 KB (orders 1,234,567, items 0)`
+2 of 6 backups completed
+❌ *users*: failed, mongodb://***@db:27017 refused
+❌ *stock*: did not run
+❌ *logs*: did not finish
+⏳ *events*: still running
+✅ *Backup Task 99 (deleted)*: 2.0 KB, rows not counted
+✅ *orders*: 1,234,567 rows, 2.0 KB`
 	if got != want {
 		t.Errorf("the report is\n%s\n\nwant\n%s", got, want)
 	}
@@ -104,7 +104,7 @@ func TestEachTimeOfAJobIsChecked(t *testing.T) {
 	ran(t, id, "2026-12-24 03:00", domain.RunCompleted, "")
 
 	got, _ := reportAt(t, "2026-12-24 07:00")
-	if !strings.Contains(got, "\n❌ orders 02:00: did not run\n") {
+	if !strings.Contains(got, "\n2 of 3 backups completed\n❌ *orders* 02:00: did not run\n✅ *orders* 01:00: ") {
 		t.Errorf("a run missed between two others is not reported:\n%s", got)
 	}
 
@@ -125,7 +125,7 @@ func TestAJobThatRunsAllDayTakesOneLine(t *testing.T) {
 		ran(t, id, start.Format("2006-01-02 15:04"), domain.RunCompleted, "", domain.TableRows{Table: "orders", Rows: 5})
 	}
 	got, alert := reportAt(t, "2026-12-24 07:00")
-	if !strings.Contains(got, "Completed: 24\n✅ orders, 24 runs, the last at 06:00: 5 rows, 2.0 KB") || strings.Count(got, "\n") != 2 {
+	if !strings.Contains(got, "24 of 24 backups completed\n✅ *orders*: 24 runs, the last with 5 rows, 2.0 KB") || strings.Count(got, "\n") != 2 {
 		t.Errorf("the report is\n%s", got)
 	}
 	if alert != slack.SlackAlertGood {
@@ -208,7 +208,7 @@ func TestARunDueAtTheTimeOfTheReportIsInTheNextOne(t *testing.T) {
 	inTokyo(t)
 	db := useTempJobDB(t)
 	insertJob(t, db, 1, `{"name":"orders","schedule":"0 7 * * *"}`)
-	if got, _ := reportAt(t, "2026-12-24 07:00"); !strings.Contains(got, "Did not run: 1\n❌ orders 07:00: did not run") {
+	if got, _ := reportAt(t, "2026-12-24 07:00"); !strings.Contains(got, "0 of 1 backups completed\n❌ *orders*: did not run") {
 		t.Errorf("the report is\n%s", got)
 	}
 }
@@ -218,7 +218,7 @@ func TestARunAfterTheReportDoesNotHideAMissedOne(t *testing.T) {
 	db := useTempJobDB(t)
 	id := insertJob(t, db, 1, `{"name":"orders","schedule":"0 3 * * *"}`)
 	ran(t, id, "2026-12-24 07:10", domain.RunCompleted, "")
-	if got, _ := reportAt(t, "2026-12-24 07:00"); !strings.Contains(got, "❌ orders 03:00: did not run") {
+	if got, _ := reportAt(t, "2026-12-24 07:00"); !strings.Contains(got, "❌ *orders*: did not run") {
 		t.Errorf("the report is\n%s", got)
 	}
 }
@@ -231,8 +231,33 @@ func TestAJobThatCannotRunIsReported(t *testing.T) {
 	insertJob(t, db, 1, `{"name":"by hand"}`)
 	insertJob(t, db, 0, `{"name":"paused","schedule":"nonsense"}`)
 	got, alert := reportAt(t, "2026-12-24 07:00")
-	if strings.Count(got, "cannot run") != 2 || !strings.Contains(got, "❌ never: cannot run") || alert != slack.SlackAlertWarning {
+	if strings.Count(got, "cannot run") != 2 || !strings.Contains(got, "❌ *never*: cannot run") || alert != slack.SlackAlertWarning {
 		t.Errorf("the report is\n%s", got)
+	}
+}
+
+func TestAJobThatMissedSeveralTimesNamesThem(t *testing.T) {
+	inTokyo(t)
+	db := useTempJobDB(t)
+	insertJob(t, db, 1, `{"name":"orders","schedule":"0 2,3 * * *"}`)
+	if got, _ := reportAt(t, "2026-12-24 07:00"); !strings.HasSuffix(got, "\n0 of 2 backups completed\n❌ *orders* 02:00, 03:00: did not run") {
+		t.Errorf("the report is\n%s", got)
+	}
+}
+
+func TestTheReasonOfAFailureIsItsCause(t *testing.T) {
+	for message, want := range map[string]string{
+		"": "",
+		`failed to connect to MySQL: lookup "crm-db": no such host`:                                                    "no such host",
+		"mysqldump failed: exit status 2: Access denied for user 'a'@'b' (using password: YES) when trying to connect": "Access denied for user 'a'@'b' (using password: YES) when trying to connect",
+		"mongoexport failed: exit status 1":                                                                            "mongoexport failed: exit status 1",
+		"zip failed: exit status 9, output: ":                                                                          "zip failed: exit status 9, output:",
+		"dial: mysql://root:secret@db:3306 unreachable":                                                                "mysql://***@db:3306 unreachable",
+		"upload failed: " + strings.Repeat("x", 300):                                                                   strings.Repeat("x", 200) + "…",
+	} {
+		if got := reason(message); got != want {
+			t.Errorf("reason(%q) = %q, want %q", message, got, want)
+		}
 	}
 }
 
