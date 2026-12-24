@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/retail-ai-inc/sync/internal/platform/secret"
 	"github.com/retail-ai-inc/sync/internal/platform/sqlite"
@@ -31,11 +32,13 @@ func TestNotificationsReachTheRunningConfiguration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if before != (Notifications{DailyReport: true, DailyReportTime: DefaultDailyReportTime}) {
+	if before != (Notifications{DailyReport: true, DailyReportTime: DefaultDailyReportTime,
+		BackupReportTime: DefaultBackupReportTime}) {
 		t.Errorf("a new database holds %+v", before)
 	}
 
 	want := Notifications{RowCountMonitoring: true, DailyReport: false, DailyReportTime: "09:30",
+		BackupReport: true, BackupReportTime: "08:00",
 		SlackWebhookURL: "https://hooks.example.com/x", SlackChannel: "#sync"}
 	if err := SaveNotifications(want); err != nil {
 		t.Fatal(err)
@@ -97,5 +100,30 @@ func TestParseDailyReportTime(t *testing.T) {
 		if _, _, err := ParseDailyReportTime(value); err == nil {
 			t.Errorf("%q was taken as a time", value)
 		}
+	}
+}
+
+func TestABackupReportIsClaimedOnce(t *testing.T) {
+	t.Setenv("SYNC_DB_PATH", filepath.Join(t.TempDir(), "sync.db"))
+	claim := func(at time.Time) bool {
+		t.Helper()
+		mine, err := ClaimBackupReport(at)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return mine
+	}
+	at := time.Now().Truncate(time.Second)
+	if !claim(at) || claim(at) || claim(at.Add(-time.Hour)) || !claim(at.Add(24*time.Hour)) {
+		t.Error("a report is not claimed exactly once")
+	}
+
+	// Saving the settings leaves out a report whose time has already passed.
+	t.Setenv("SYNC_DB_PATH", filepath.Join(t.TempDir(), "sync.db"))
+	if err := SaveNotifications(Notifications{BackupReport: true}); err != nil {
+		t.Fatal(err)
+	}
+	if claim(at.Add(-time.Minute)) || !claim(at.Add(time.Minute)) {
+		t.Error("saving did not mark the reports until now, and only those")
 	}
 }

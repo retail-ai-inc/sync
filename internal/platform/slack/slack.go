@@ -287,7 +287,7 @@ func (s *SlackNotifier) SendSyncStatus(ctx context.Context, syncType, sourceName
 func (s *SlackNotifier) SendBackupStatus(ctx context.Context, backupType, tableName, fileName string, fileSize int64) error {
 	message := fmt.Sprintf("💾 %s Backup Completed", backupType)
 	details := fmt.Sprintf("Table: %s\nFile: %s\nSize: %s",
-		tableName, fileName, formatFileSize(fileSize))
+		tableName, fileName, FormatFileSize(fileSize))
 
 	return s.SendNotification(ctx, message+"\n"+details, &SlackNotificationOptions{
 		AlertType: SlackAlertGood,
@@ -295,7 +295,17 @@ func (s *SlackNotifier) SendBackupStatus(ctx context.Context, backupType, tableN
 	})
 }
 
-func formatFileSize(size int64) string {
+// FirstLines joins as many lines as a message has room for. Slack cuts a long
+// message short, and the totals above a list describe the rest.
+func FirstLines(lines []string, limit int) string {
+	if extra := len(lines) - limit; extra > 0 {
+		lines = append(lines[:limit:limit], fmt.Sprintf("… and %d more", extra))
+	}
+	return strings.Join(lines, "\n")
+}
+
+// FormatFileSize writes a number of bytes for a person to read.
+func FormatFileSize(size int64) string {
 	const unit = 1024
 	if size < unit {
 		return fmt.Sprintf("%d B", size)

@@ -45,7 +45,12 @@ CREATE TABLE IF NOT EXISTS config_global (
     row_count_interval_seconds        INTEGER NOT NULL DEFAULT 3600,
     daily_report_enabled              INTEGER NOT NULL DEFAULT 1,
     -- A time of day in Japan.
-    daily_report_time                 TEXT    NOT NULL DEFAULT '00:05'
+    daily_report_time                 TEXT    NOT NULL DEFAULT '00:05',
+    backup_report_enabled             INTEGER NOT NULL DEFAULT 0,
+    backup_report_time                TEXT    NOT NULL DEFAULT '07:00',
+    -- The last report time that was dealt with, in UTC. It keeps a restart from
+    -- sending a report twice or leaving it out.
+    backup_report_last                DATETIME
 );
 
 CREATE TABLE IF NOT EXISTS sync_tasks (
@@ -66,6 +71,21 @@ CREATE TABLE IF NOT EXISTS backup_tasks (
     last_run_time    DATETIME,
     last_run_status  TEXT,
     last_run_message TEXT
+);
+
+-- Every run of every job. backup_tasks holds only the last one, which says
+-- nothing about a job that runs more than once a day.
+CREATE TABLE IF NOT EXISTS backup_runs (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    backup_id   INTEGER NOT NULL,
+    started_at  DATETIME NOT NULL,
+    finished_at DATETIME,
+    status      TEXT NOT NULL,
+    message     TEXT,
+    files       INTEGER NOT NULL DEFAULT 0,
+    bytes       INTEGER NOT NULL DEFAULT 0,
+    -- A JSON array of {"table", "rows"}, for the tables whose rows were counted.
+    table_rows  TEXT
 );
 
 CREATE TABLE IF NOT EXISTS users (
@@ -140,6 +160,7 @@ CREATE TABLE IF NOT EXISTS ddl_acknowledgements (
 CREATE INDEX IF NOT EXISTS idx_last_updated ON changestream_statistics(last_updated);
 CREATE INDEX IF NOT EXISTS idx_ddl_ack_outstanding ON ddl_acknowledgements(task_id, digest, used_at);
 CREATE INDEX IF NOT EXISTS idx_audit_log_at ON audit_log(at);
+CREATE INDEX IF NOT EXISTS idx_backup_runs_started ON backup_runs(started_at);
 `
 
 // ensured records the database files this process has already applied the
@@ -218,6 +239,10 @@ var addedColumns = []struct{ table, column, definition string }{
 	// On, because it was sent before there was a switch for it.
 	{"config_global", "daily_report_enabled", "INTEGER NOT NULL DEFAULT 1"},
 	{"config_global", "daily_report_time", "TEXT NOT NULL DEFAULT '00:05'"},
+	// Off, because nothing sent it before.
+	{"config_global", "backup_report_enabled", "INTEGER NOT NULL DEFAULT 0"},
+	{"config_global", "backup_report_time", "TEXT NOT NULL DEFAULT '07:00'"},
+	{"config_global", "backup_report_last", "DATETIME"},
 }
 
 // addColumns adds each of those columns if it is missing. SQLite has no ADD

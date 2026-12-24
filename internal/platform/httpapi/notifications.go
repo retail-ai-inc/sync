@@ -21,6 +21,9 @@ type notificationsBody struct {
 	RowCountMonitoring bool   `json:"rowCountMonitoring"`
 	DailyReport        bool   `json:"dailyReport"`
 	DailyReportTime    string `json:"dailyReportTime"`
+	// Left out, these keep what is stored: UI v1.1 does not send them.
+	BackupReport     *bool   `json:"backupReport"`
+	BackupReportTime *string `json:"backupReportTime"`
 	// SlackWebhookURL is answered as a mask, because a guest can read this and
 	// the URL is all it takes to post to the channel. The mask sent back means
 	// "the one already stored", and an empty string removes it.
@@ -33,6 +36,8 @@ func notificationsBodyOf(n config.Notifications) notificationsBody {
 		RowCountMonitoring: n.RowCountMonitoring,
 		DailyReport:        n.DailyReport,
 		DailyReportTime:    n.DailyReportTime,
+		BackupReport:       &n.BackupReport,
+		BackupReportTime:   &n.BackupReportTime,
 		SlackWebhookURL:    n.SlackWebhookURL,
 		SlackChannel:       n.SlackChannel,
 	}
@@ -66,19 +71,43 @@ func UpdateNotificationsHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Read only when something of it is kept. A webhook that can no longer be
+	// decrypted fails here, and sending a new one has to work then.
+	var stored config.Notifications
+	if body.BackupReport == nil || body.BackupReportTime == nil ||
+		strings.TrimSpace(body.SlackWebhookURL) == httpx.RedactedPassword {
+		var err error
+		if stored, err = config.LoadNotifications(); err != nil {
+			refuseNotifications(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+
 	wanted := config.Notifications{
 		RowCountMonitoring: body.RowCountMonitoring,
 		DailyReport:        body.DailyReport,
 		DailyReportTime:    strings.TrimSpace(body.DailyReportTime),
+		BackupReport:       stored.BackupReport,
+		BackupReportTime:   stored.BackupReportTime,
 		SlackWebhookURL:    strings.TrimSpace(body.SlackWebhookURL),
 		SlackChannel:       strings.TrimSpace(body.SlackChannel),
 	}
 	if wanted.DailyReportTime == "" {
 		wanted.DailyReportTime = config.DefaultDailyReportTime
 	}
-	if _, _, err := config.ParseDailyReportTime(wanted.DailyReportTime); err != nil {
-		refuseNotifications(w, http.StatusBadRequest, err.Error())
-		return
+	if body.BackupReport != nil {
+		wanted.BackupReport = *body.BackupReport
+	}
+	if body.BackupReportTime != nil {
+		if wanted.BackupReportTime = strings.TrimSpace(*body.BackupReportTime); wanted.BackupReportTime == "" {
+			wanted.BackupReportTime = config.DefaultBackupReportTime
+		}
+	}
+	for _, at := range []string{wanted.DailyReportTime, wanted.BackupReportTime} {
+		if _, _, err := config.ParseDailyReportTime(at); err != nil {
+			refuseNotifications(w, http.StatusBadRequest, err.Error())
+			return
+		}
 	}
 	if wanted.SlackChannel != "" && !slackChannel.MatchString(wanted.SlackChannel) {
 		refuseNotifications(w, http.StatusBadRequest, "the channel is not a Slack channel name or ID")
@@ -87,11 +116,6 @@ func UpdateNotificationsHandler(w http.ResponseWriter, r *http.Request) {
 	switch wanted.SlackWebhookURL {
 	case "":
 	case httpx.RedactedPassword:
-		stored, err := config.LoadNotifications()
-		if err != nil {
-			refuseNotifications(w, http.StatusInternalServerError, err.Error())
-			return
-		}
 		wanted.SlackWebhookURL = stored.SlackWebhookURL
 	default:
 		if !isWebhook(wanted.SlackWebhookURL) {

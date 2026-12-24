@@ -43,6 +43,7 @@ func TestNotificationsThatCannotWorkAreRefused(t *testing.T) {
 	admin, _ := withUsers(t)
 	for name, body := range map[string]string{
 		"time":        `{"dailyReportTime":"25:00"}`,
+		"backup time": `{"backupReportTime":"7am"}`,
 		"plain http":  `{"slackWebhookUrl":"http://hooks.example.com/x"}`,
 		"not a URL":   `{"slackWebhookUrl":"-o/tmp/x"}`,
 		"channel":     `{"slackChannel":"#a\",\"x\":\"b"}`,
@@ -55,7 +56,8 @@ func TestNotificationsThatCannotWorkAreRefused(t *testing.T) {
 			}
 		})
 	}
-	if got, err := config.LoadNotifications(); err != nil || got != (config.Notifications{DailyReport: true, DailyReportTime: "00:05"}) {
+	if got, err := config.LoadNotifications(); err != nil || got != (config.Notifications{DailyReport: true, DailyReportTime: "00:05",
+		BackupReportTime: "07:00"}) {
 		t.Errorf("a refused change was stored: %+v, %v", got, err)
 	}
 }
@@ -64,7 +66,7 @@ func TestNotificationsThatCannotWorkAreRefused(t *testing.T) {
 func TestSavingTheReplicationSettingsLeavesTheNotificationsAlone(t *testing.T) {
 	admin, _ := withUsers(t)
 	want := config.Notifications{RowCountMonitoring: true, DailyReportTime: "09:30",
-		SlackWebhookURL: "https://hooks.example.com/x", SlackChannel: "#sync"}
+		BackupReport: true, BackupReportTime: "08:00", SlackWebhookURL: "https://hooks.example.com/x", SlackChannel: "#sync"}
 	if err := config.SaveNotifications(want); err != nil {
 		t.Fatal(err)
 	}
@@ -73,5 +75,24 @@ func TestSavingTheReplicationSettingsLeavesTheNotificationsAlone(t *testing.T) {
 	}
 	if got, err := config.LoadNotifications(); err != nil || got != want {
 		t.Errorf("the notifications are now %+v, %v", got, err)
+	}
+}
+
+// UI v1.1 saves the notification settings without the backup report.
+func TestAnOlderConsoleLeavesTheBackupReportAlone(t *testing.T) {
+	admin, _ := withUsers(t)
+	for _, body := range []string{`{"backupReport":true,"backupReportTime":"08:30"}`, `{"dailyReportTime":"10:00"}`} {
+		if rec := call(t, http.MethodPut, notificationsPath, body, admin); rec.Code != http.StatusOK {
+			t.Fatalf("PUT = %d: %s", rec.Code, rec.Body)
+		}
+		if got, err := config.LoadNotifications(); err != nil || !got.BackupReport || got.BackupReportTime != "08:30" {
+			t.Errorf("after %s the settings are %+v, %v", body, got, err)
+		}
+	}
+	if rec := call(t, http.MethodPut, notificationsPath, `{"backupReport":false}`, admin); rec.Code != http.StatusOK {
+		t.Fatalf("PUT = %d: %s", rec.Code, rec.Body)
+	}
+	if got, err := config.LoadNotifications(); err != nil || got.BackupReport {
+		t.Errorf("the report was not turned off: %+v, %v", got, err)
 	}
 }

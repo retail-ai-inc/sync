@@ -1,0 +1,214 @@
+package app
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/sirupsen/logrus"
+
+	"github.com/retail-ai-inc/sync/internal/backup/domain"
+	"github.com/retail-ai-inc/sync/internal/backup/infra"
+	"github.com/retail-ai-inc/sync/internal/platform/config"
+	"github.com/retail-ai-inc/sync/internal/platform/slack"
+)
+
+func tokyo(clock string) time.Time {
+	at, err := time.ParseInLocation("2006-01-02 15:04", clock, japan)
+	if err != nil {
+		panic(err)
+	}
+	return at
+}
+
+func inTokyo(t *testing.T) {
+	t.Helper()
+	previous := time.Local
+	time.Local = japan
+	t.Cleanup(func() { time.Local = previous })
+}
+
+// ran stores a run that took a minute. A run without a status never ended.
+func ran(t *testing.T, id int64, start, status, message string, tables ...domain.TableRows) {
+	t.Helper()
+	run := domain.RunRecord{BackupID: int(id), StartedAt: tokyo(start), Status: domain.RunRunning}
+	record, err := infra.StartRunRecord(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status == "" {
+		return
+	}
+	run.FinishedAt, run.Status, run.Message = run.StartedAt.Add(time.Minute), status, message
+	run.Files, run.Bytes, run.Tables = 1, 2048, tables
+	if err := infra.FinishRunRecord(record, run); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func reportAt(t *testing.T, at string) (string, slack.SlackAlertType) {
+	t.Helper()
+	message, alert, err := backupReport(tokyo(at))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return message, alert
+}
+
+func TestTheReportCoversTheWholeNight(t *testing.T) {
+	inTokyo(t)
+	db := useTempJobDB(t)
+	good := insertJob(t, db, 1, `{"name":"orders","schedule":"0 1 * * *"}`)
+	bad := insertJob(t, db, 1, `{"name":"users","schedule":"0 2 * * *"}`)
+	insertJob(t, db, 1, `{"name":"stock","schedule":"0 3 * * *"}`)
+	insertJob(t, db, 0, `{"name":"paused","schedule":"0 3 * * *"}`)
+	insertJob(t, db, 1, `{"name":"monthly","schedule":"0 3 1 * *"}`)
+	cut := insertJob(t, db, 1, `{"name":"logs","schedule":"0 4 * * *"}`)
+	slow := insertJob(t, db, 1, `{"name":"events","schedule":"0 6 * * *"}`)
+
+	ran(t, good, "2026-12-23 01:00", domain.RunFailed, "yesterday's failure")
+	ran(t, good, "2026-12-24 01:00", domain.RunCompleted, "",
+		domain.TableRows{Table: "orders", Rows: 1234567}, domain.TableRows{Table: "items", Rows: 0})
+	ran(t, bad, "2026-12-24 02:00", domain.RunFailed, "mongoexport failed:\n mongodb://root:p@ss@db:27017 refused")
+	ran(t, cut, "2026-12-24 04:00", "", "")
+	ran(t, slow, "2026-12-24 06:00", "", "")
+	ran(t, 99, "2026-12-23 12:00", domain.RunCompleted, "")
+
+	got, alert := reportAt(t, "2026-12-24 07:00")
+	want := `⚠️ Backup Report
+2026-12-23 07:00 to 2026-12-24 07:00 (JST)
+
+Failed: 1
+• users, 02:00: mongoexport failed: mongodb://***@db:27017 refused
+
+Did not run: 1
+• stock, due at 03:00
+
+Did not finish: 1
+• logs, 04:00
+
+Still running: 1
+• events, 06:00
+
+Completed: 2
+• Backup Task 99 (deleted), 12:00: 2.0 KB in 1m0s, rows not counted
+• orders, 01:00: 1,234,567 rows, 2.0 KB in 1m0s (orders 1,234,567, items 0)`
+	if got != want {
+		t.Errorf("the report is\n%s\n\nwant\n%s", got, want)
+	}
+	if alert != slack.SlackAlertWarning {
+		t.Errorf("the alert is %q", alert)
+	}
+}
+
+func TestEachTimeOfAJobIsChecked(t *testing.T) {
+	inTokyo(t)
+	db := useTempJobDB(t)
+	id := insertJob(t, db, 1, `{"name":"orders","schedule":"0 1,2,3 * * *"}`)
+	ran(t, id, "2026-12-24 01:00", domain.RunCompleted, "")
+	ran(t, id, "2026-12-24 03:00", domain.RunCompleted, "")
+
+	got, _ := reportAt(t, "2026-12-24 07:00")
+	if !strings.Contains(got, "Did not run: 1\n• orders, due at 02:00\n") {
+		t.Errorf("a run missed between two others is not reported:\n%s", got)
+	}
+
+	// A change moves the start of what is expected to the time of the change.
+	if _, err := db.Exec(`UPDATE backup_tasks SET last_update_time = '2026-12-23 17:30:00'`); err != nil {
+		t.Fatal(err)
+	}
+	if got, alert := reportAt(t, "2026-12-24 07:00"); strings.Contains(got, "Did not run") || alert != slack.SlackAlertGood {
+		t.Errorf("a time from before the job was changed is reported:\n%s", got)
+	}
+}
+
+func TestAJobThatRunsAllDayTakesOneLine(t *testing.T) {
+	inTokyo(t)
+	db := useTempJobDB(t)
+	id := insertJob(t, db, 1, `{"name":"orders","schedule":"0 * * * *"}`)
+	for start := tokyo("2026-12-23 08:00"); !start.After(tokyo("2026-12-24 06:00")); start = start.Add(time.Hour) {
+		ran(t, id, start.Format("2006-01-02 15:04"), domain.RunCompleted, "", domain.TableRows{Table: "orders", Rows: 5})
+	}
+	got, alert := reportAt(t, "2026-12-24 07:00")
+	if !strings.Contains(got, "Completed: 23\n• orders, 23 runs, the last at 06:00: 5 rows") || strings.Count(got, "•") != 1 {
+		t.Errorf("the report is\n%s", got)
+	}
+	if alert != slack.SlackAlertGood {
+		t.Errorf("a run due at the time of the report is taken as missed:\n%s", got)
+	}
+}
+
+func TestAQuietDay(t *testing.T) {
+	inTokyo(t)
+	db := useTempJobDB(t)
+	if got, _ := reportAt(t, "2026-12-24 07:00"); got != "" {
+		t.Errorf("without a job the report is\n%s", got)
+	}
+	insertJob(t, db, 1, `{"name":"monthly","schedule":"0 3 1 * *"}`)
+	if got, _ := reportAt(t, "2026-12-24 07:00"); !strings.Contains(got, "No backup was due.") {
+		t.Errorf("the report is\n%s", got)
+	}
+}
+
+func TestTheReportIsSentOnceAtItsTime(t *testing.T) {
+	db := useTempJobDB(t)
+	insertJob(t, db, 1, `{"name":"orders","schedule":"0 1 * * *"}`)
+
+	var sent []string
+	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if !json.Valid(body) {
+			t.Errorf("Slack was sent %s", body)
+		}
+		sent = append(sent, string(body))
+	}))
+	defer server.Close()
+
+	log := logrus.New()
+	log.SetOutput(io.Discard)
+	settings := config.Notifications{BackupReportTime: "07:00", SlackWebhookURL: server.URL}
+	// Saved now, so the days below are later ones.
+	day := time.Now().In(japan).AddDate(0, 0, 2).Format("2006-01-02 ")
+	at := func(clock string) { sendReportWhenDue(context.Background(), tokyo(day+clock), log) }
+	save := func(on bool) {
+		t.Helper()
+		settings.BackupReport = on
+		if err := config.SaveNotifications(settings); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	save(false)
+	at("07:00")
+	save(true)
+	at("06:59")
+	at("09:00")
+	if len(sent) != 0 {
+		t.Fatalf("sent while off, early or two hours late: %q", sent)
+	}
+	at("07:01")
+	at("07:02")
+	if len(sent) != 1 || !strings.Contains(sent[0], "Backup Report") {
+		t.Errorf("sent %d reports, want one: %q", len(sent), sent)
+	}
+}
+
+func TestARunIsRecordedInTheHistory(t *testing.T) {
+	db := useTempJobDB(t)
+	id := insertJob(t, db, 1, `{"name":"broken","sourceType":"none","database":{"tables":["a"]}}`)
+	execute("history", int(id))
+
+	runs, err := infra.RunsStartedSince(time.Now().Add(-time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(runs) != 1 || runs[0].BackupID != int(id) || runs[0].Status != domain.RunFailed ||
+		runs[0].Message == "" || runs[0].FinishedAt.IsZero() {
+		t.Errorf("the history holds %+v", runs)
+	}
+}

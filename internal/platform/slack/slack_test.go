@@ -64,8 +64,8 @@ func TestFormatFileSize(t *testing.T) {
 	}
 
 	for _, tc := range tests {
-		if got := formatFileSize(tc.size); got != tc.want {
-			t.Errorf("formatFileSize(%d) = %q, want %q", tc.size, got, tc.want)
+		if got := FormatFileSize(tc.size); got != tc.want {
+			t.Errorf("FormatFileSize(%d) = %q, want %q", tc.size, got, tc.want)
 		}
 	}
 }
@@ -73,8 +73,8 @@ func TestFormatFileSize(t *testing.T) {
 // A negative size is smaller than the unit, so it is reported in bytes rather
 // than rejected.
 func TestFormatFileSizeOnANegativeSize(t *testing.T) {
-	if got := formatFileSize(-1); got != "-1 B" {
-		t.Errorf("formatFileSize(-1) = %q, want %q", got, "-1 B")
+	if got := FormatFileSize(-1); got != "-1 B" {
+		t.Errorf("FormatFileSize(-1) = %q, want %q", got, "-1 B")
 	}
 }
 

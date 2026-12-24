@@ -85,10 +85,10 @@ func dailyReport(day time.Time, counts []DailyCount) (string, slack.SlackAlertTy
 	}
 	sections := []string{fmt.Sprintf("%s Daily Data Comparison\nDate: %s (JST)", status, day.Format("2006-01-02"))}
 	if len(differing) > 0 {
-		sections = append(sections, fmt.Sprintf("Different: %d\n%s", len(differing), firstLines(differing)))
+		sections = append(sections, fmt.Sprintf("Different: %d\n%s", len(differing), slack.FirstLines(differing, dailyReportLines)))
 	}
 	if len(failed) > 0 {
-		sections = append(sections, fmt.Sprintf("Could not be counted: %d\n%s", len(failed), firstLines(failed)))
+		sections = append(sections, fmt.Sprintf("Could not be counted: %d\n%s", len(failed), slack.FirstLines(failed, dailyReportLines)))
 	}
 	sections = append(sections, fmt.Sprintf("Matching: %d of %d", matching, len(counts)))
 	return strings.Join(sections, "\n\n"), alert
@@ -99,11 +99,4 @@ func countOrFailed(count int64) string {
 		return "failed"
 	}
 	return fmt.Sprint(count)
-}
-
-func firstLines(lines []string) string {
-	if extra := len(lines) - dailyReportLines; extra > 0 {
-		lines = append(lines[:dailyReportLines:dailyReportLines], fmt.Sprintf("… and %d more, listed in the log", extra))
-	}
-	return strings.Join(lines, "\n")
 }

@@ -116,6 +116,9 @@ func randomSuffix() string {
 	return hex.EncodeToString(buf)
 }
 
+// runTimeout is the longest a run may take.
+const runTimeout = 2 * time.Hour
+
 func execute(taskID string, id int) {
 	AdvanceRun(taskID, domain.RunRunning, "Backup execution started", nil)
 	started := time.Now()
@@ -132,10 +135,14 @@ func execute(taskID string, id int) {
 	}
 	defer db.Close()
 
+	record := domain.RunRecord{BackupID: id, StartedAt: started, Status: domain.RunRunning}
+	recordID, err := infra.StartRunRecord(record)
+	if err != nil {
+		logrus.Warnf("[BackupExecutor] Failed to record the start of task %d: %v", id, err)
+	}
 	executor := export.NewBackupExecutor(db)
 
-	// Use background context with 2-hour timeout
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Hour)
+	ctx, cancel := context.WithTimeout(context.Background(), runTimeout)
 	defer cancel()
 
 	if err := executor.Execute(ctx, id); err != nil {
@@ -145,6 +152,7 @@ func execute(taskID string, id int) {
 		// see "failed" at a moment when nothing on disk says so yet — and if the
 		// process went down in that window, nothing ever would.
 		recordOutcome(id, domain.RunFailed, err.Error())
+		recordFinish(recordID, record, domain.RunFailed, err.Error(), executor)
 		AdvanceRun(taskID, domain.RunFailed, "Backup execution failed", err)
 		reportOutcome(id, false, time.Now(), time.Since(started))
 		return
@@ -158,6 +166,7 @@ func execute(taskID string, id int) {
 
 	wrote := executor.Uploaded()
 	recordOutcome(id, domain.RunCompleted, describeContents(wrote))
+	recordFinish(recordID, record, domain.RunCompleted, "", executor)
 	AdvanceRun(taskID, domain.RunCompleted, "Backup executed successfully", nil)
 	reportOutcome(id, true, time.Now(), time.Since(started))
 	reportContents(id, wrote)
@@ -169,6 +178,20 @@ func execute(taskID string, id int) {
 func recordOutcome(id int, status, message string) {
 	if err := infra.RecordRunOutcome(id, httpx.TimeNowStr(), status, message); err != nil {
 		logrus.Warnf("[BackupExecutor] Failed to record the outcome of task %d: %v", id, err)
+	}
+}
+
+// recordFinish completes a run's row in the history. A run that failed part way
+// keeps what it had written by then.
+func recordFinish(recordID int64, run domain.RunRecord, status, message string, executor *export.BackupExecutor) {
+	if recordID == 0 {
+		return
+	}
+	wrote := executor.Uploaded()
+	run.FinishedAt, run.Status, run.Message = time.Now(), status, message
+	run.Files, run.Bytes, run.Tables = wrote.Files, wrote.Bytes, executor.Tables()
+	if err := infra.FinishRunRecord(recordID, run); err != nil {
+		logrus.Warnf("[BackupExecutor] Failed to record the end of task %d: %v", run.BackupID, err)
 	}
 }
 
