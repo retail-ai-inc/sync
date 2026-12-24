@@ -111,13 +111,20 @@ cd sync
 # 2. Install dependencies
 go mod tidy
 
-# 3. Run the application
+# 3. Download the web UI (again after ui/version.env changes)
+make ui
+
+# 4. Run the application
 go run ./cmd/sync
 
-# 4. Build the Docker image
+# 5. Build the Docker image
 docker build -t sync .
 docker run -d -p 8080:8080 -e SYNC_ADMIN_PASSWORD='choose-one' -v sync-state:/mnt/state sync
 ```
+
+The web UI is built in [sync-ui](https://github.com/retail-ai-inc/sync-ui) and downloaded from its releases. To update it, set the version and SHA-256 in `ui/version.env`.
+
+<img width="800" alt="Publish the UI in sync-ui, set its version in sync, build the image, which downloads it, and run sync, which does not" src="assets/readme/ui-release-flow.png" />
 
 **Access the Web UI**:
 - URL: [http://localhost:8080](http://localhost:8080)

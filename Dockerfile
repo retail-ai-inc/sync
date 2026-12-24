@@ -1,7 +1,8 @@
 FROM golang:1.27-alpine AS builder
 
-# Install unzip tool for extracting the UI files
-RUN apk add --no-cache unzip
+# Install the tools that download and unpack the UI. Without curl the download
+# falls back to wget, which does not retry.
+RUN apk add --no-cache curl unzip
 
 # Set the working directory
 WORKDIR /app
@@ -15,6 +16,10 @@ COPY go.mod go.sum ./
 # Download dependencies
 RUN go mod download
 
+# Download the UI, before the source so that a code change does not repeat it
+COPY ui/version.env ui/download.sh ./ui/
+RUN sh ui/download.sh
+
 # Copy source code
 COPY . .
 
@@ -24,9 +29,6 @@ ENV CGO_ENABLED=1
 # naming the file builds only that file — "undefined: runSyncTasks" at image
 # build time while `go build ./...` passes locally.
 RUN go build -o sync ./cmd/sync
-
-# Extract the UI files during the build stage
-RUN mkdir -p /app/ui && unzip -o /app/ui/dist.zip -d /app/ui/
 
 # Use a smaller base image to run the application
 FROM alpine:latest
@@ -64,8 +66,8 @@ RUN mkdir -p /mnt/state
 
 ENV SYNC_DB_PATH=/mnt/state/sync.db
 
-# Copy the extracted UI files
-COPY --from=builder /app/ui /app/ui
+# Copy the UI files
+COPY --from=builder /app/ui/dist /app/ui/dist
 
 # Copy the cloudbuild.sh script for Slack notifications
 COPY cloudbuild.sh /app/cloudbuild.sh

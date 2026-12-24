@@ -1,7 +1,7 @@
-# The UI is delivered as ui/dist.zip and unpacked during the build. A locally
-# extracted ui/dist must not be copied in: unzip -o only overwrites matching
-# names, so stale content-hashed chunks would survive into the image.
+# The build downloads the UI named in ui/version.env. A local copy must not be
+# copied over it.
 ui/dist
+ui/dist.zip
 
 # Build output and local state. The control database is created by the program
 # at SYNC_DB_PATH on first start; a developer's local copy must not reach the
