@@ -150,17 +150,21 @@ func SendTestNotificationHandler(w http.ResponseWriter, r *http.Request) {
 		refuseNotifications(w, http.StatusBadRequest, "the body is not a webhook and a channel")
 		return
 	}
-	webhook, channel := strings.TrimSpace(body.SlackWebhookURL), strings.TrimSpace(body.SlackChannel)
-	if webhook == httpx.RedactedPassword {
+	sent, channel := strings.TrimSpace(body.SlackWebhookURL), strings.TrimSpace(body.SlackChannel)
+	// Never the address as it was sent, only the stored one or one of Slack's.
+	var webhook string
+	path, isSlack := strings.CutPrefix(sent, slackHooks)
+	switch {
+	case sent == httpx.RedactedPassword:
 		stored, err := config.LoadNotifications()
 		if err != nil {
 			refuseNotifications(w, http.StatusInternalServerError, err.Error())
 			return
 		}
 		webhook = stored.SlackWebhookURL
-	} else if path, isSlack := strings.CutPrefix(webhook, slackHooks); isSlack {
+	case isSlack:
 		webhook = slackHooks + path
-	} else if webhook != "" {
+	case sent != "":
 		refuseNotifications(w, http.StatusBadRequest, "save this webhook first: only one that starts with "+slackHooks+" can be tested before that")
 		return
 	}
