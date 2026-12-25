@@ -185,6 +185,14 @@ func TestChangesThatCannotBeReadStopTheTask(t *testing.T) {
 			"SET SESSION binlog_format = STATEMENT", "UPDATE %s SET Balance = 9 WHERE Id = 3"}},
 		{"an XA transaction, rolled back", "XA transaction", []string{
 			"XA START 'x%[1]s'", insert, "XA END 'x%[1]s'", "XA PREPARE 'x%[1]s'", "XA ROLLBACK 'x%[1]s'"}},
+		{"an XA transaction that ends with a savepoint, rolled back", "XA transaction", []string{
+			"XA START 'x%[1]s'", insert, "SAVEPOINT a", "XA END 'x%[1]s'", "XA PREPARE 'x%[1]s'", "XA ROLLBACK 'x%[1]s'"}},
+		{"an XA transaction between savepoints, rolled back", "XA transaction", []string{
+			"XA START 'x%[1]s'", "SAVEPOINT a", insert, "SAVEPOINT b", "XA END 'x%[1]s'", "XA PREPARE 'x%[1]s'",
+			"XA ROLLBACK 'x%[1]s'"}},
+		{"an XA transaction logged as a statement", "logged as a statement", []string{
+			"SET SESSION binlog_format = STATEMENT", "XA START 'x%[1]s'", "UPDATE %[1]s SET Balance = 9 WHERE Id = 3",
+			"XA END 'x%[1]s'", "XA PREPARE 'x%[1]s'", "XA COMMIT 'x%[1]s'"}},
 		{"a renamed column", "renames a column", []string{
 			"ALTER TABLE %s RENAME COLUMN Currency TO Ccy"}},
 	}
@@ -263,5 +271,67 @@ func TestASourceThatLostTransactionsIsRefused(t *testing.T) {
 	}
 	if err := p.refusal(t); !strings.Contains(err.Error(), "11111111-1111-1111-1111-111111111111:1-5") {
 		t.Errorf("err = %v, want the lost transactions named", err)
+	}
+}
+
+// It has no transaction to end, so a COMMIT is logged after its rows instead.
+func TestATableWithoutTransactionsArrivesWhole(t *testing.T) {
+	p := newPair(t, "CREATE TABLE %s (Id bigint AUTO_INCREMENT PRIMARY KEY, Amount decimal(20,4)) ENGINE=MyISAM", nil)
+	p.exec(t, "INSERT INTO "+p.table+" (Amount) VALUES (1),(2)")
+	p.keepRunning(t)
+	p.reaches(t, 2)
+	p.exec(t, "INSERT INTO "+p.table+" (Amount) VALUES (3),(4)")
+	p.exec(t, "INSERT INTO "+p.table+" (Amount) VALUES (5)")
+	// The last one is handed over when the next change begins.
+	p.exec(t, "INSERT INTO "+p.table+" (Amount) VALUES (6)")
+	p.reaches(t, 5)
+}
+
+// Only the text is left out, and it may be NULL, so nothing in the row says so.
+func TestAColumnLeftOutOfTheLogIsNotTakenForNull(t *testing.T) {
+	const create = "CREATE TABLE %s (Id bigint AUTO_INCREMENT PRIMARY KEY, Amount decimal(20,4) NOT NULL, Note text NULL)"
+	p := newPair(t, create, nil)
+	p.exec(t, "INSERT INTO "+p.table+" (Amount, Note) VALUES (1,'kept'),(2,NULL)")
+	_, stop := p.keepRunning(t)
+	p.reaches(t, 2)
+
+	// NULL in a row that is logged whole is NULL.
+	p.exec(t, "UPDATE "+p.table+" SET Amount = 3 WHERE Id = 2")
+	p.exec(t, "INSERT INTO "+p.table+" (Amount) VALUES (4)")
+	p.reaches(t, 3)
+	stop()
+
+	p.session(t, "SET SESSION binlog_row_image = NOBLOB", "UPDATE "+p.table+" SET Amount = 9 WHERE Id = 1")
+	if err := p.refusal(t); !strings.Contains(err.Error(), "without a value for Note") {
+		t.Errorf("err = %v, want the column named", err)
+	}
+	var doc bson.M
+	if err := p.collection.FindOne(context.Background(), bson.M{"Id": 1}).Decode(&doc); err != nil {
+		t.Fatal(err)
+	}
+	if doc["Note"] != "kept" {
+		t.Errorf("Note = %v, want what the source still holds", doc["Note"])
+	}
+}
+
+// Some of these are never logged with a value of their own, whoever logs them.
+func TestGeneratedColumnsAreNotTakenForLeftOut(t *testing.T) {
+	p := newPair(t, "CREATE TABLE %s (Id bigint AUTO_INCREMENT PRIMARY KEY, Amount decimal(20,4) NOT NULL, "+
+		"Twice decimal(20,4) GENERATED ALWAYS AS (Amount * 2) VIRTUAL, "+
+		"Thrice decimal(20,4) GENERATED ALWAYS AS (Amount * 3) STORED, "+
+		"Hidden text INVISIBLE, Data json, KEY (Twice))", nil)
+	p.exec(t, "INSERT INTO "+p.table+" (Amount) VALUES (1)")
+	p.keepRunning(t)
+	p.reaches(t, 1)
+	p.exec(t, "UPDATE "+p.table+" SET Amount = 5 WHERE Id = 1")
+	p.exec(t, "DELETE FROM "+p.table+" WHERE Id = 1")
+	p.exec(t, "INSERT INTO "+p.table+" (Amount) VALUES (2)")
+	p.reaches(t, 2)
+	var doc bson.M
+	if err := p.collection.FindOne(context.Background(), bson.M{"Id": 1}).Decode(&doc); err != nil {
+		t.Fatal(err)
+	}
+	if got := fmt.Sprint(doc["Amount"]); got != "5.0000" {
+		t.Errorf("Amount = %s, want the update to have arrived: %v", got, doc)
 	}
 }

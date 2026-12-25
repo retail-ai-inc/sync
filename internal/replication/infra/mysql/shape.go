@@ -258,31 +258,40 @@ func (t *tracked) missing(row []interface{}) string {
 	return ""
 }
 
-// refuseLoggedStatement stops the task when a change to one of its tables was
-// logged as the statement that made it. canal passes over those in silence, and
-// a session can ask for them whatever the server is set to. All canal says is
-// that a statement went by, which a SAVEPOINT does as well, so the source is
-// asked what it was.
-func (r *Reader) refuseLoggedStatement(pos mysql.Position, header *replication.EventHeader) error {
+// readStatement finds out what a statement inside a transaction was, and
+// reports whether it was the COMMIT that ends one. It stops the task when the
+// statement is a change to one of its tables, logged in place of the rows: canal
+// passes over those in silence, and a session can ask for them whatever the
+// server is set to. All canal says is that a statement went by, which a
+// SAVEPOINT does as well, so the source is asked what it was.
+func (r *Reader) readStatement(pos mysql.Position, header *replication.EventHeader) (commits bool, err error) {
 	if r.Source == nil || header.LogPos <= header.EventSize {
-		return nil // inside a compressed transaction, which has no place of its own
+		// Inside a compressed transaction, which has no place of its own. A table
+		// without transactions is never compressed, so none of these is its COMMIT.
+		return false, nil
+	}
+	if header.LogPos-header.EventSize == r.opened {
+		return false, nil // the BEGIN
 	}
 	var file, kind, info string
 	var from, server, to uint64
-	err := r.Source.QueryRowContext(context.Background(), fmt.Sprintf("SHOW BINLOG EVENTS IN '%s' FROM %d LIMIT 1",
+	err = r.Source.QueryRowContext(context.Background(), fmt.Sprintf("SHOW BINLOG EVENTS IN '%s' FROM %d LIMIT 1",
 		strings.ReplaceAll(pos.Name, "'", "''"), header.LogPos-header.EventSize)).
 		Scan(&file, &from, &kind, &server, &to, &info)
 	if err != nil {
-		return fmt.Errorf("read the statement at %s:%d from the source's binlog: %w", pos.Name, header.LogPos, err)
+		return false, fmt.Errorf("read the statement at %s:%d from the source's binlog: %w", pos.Name, header.LogPos, err)
 	}
 	stmts, _, err := parser.New().Parse(info, "", "")
 	if err != nil {
-		return nil // a savepoint's name, or cut short; nothing to go by
+		return false, nil // a savepoint's name, or cut short; nothing to go by
 	}
 	database := ""
 	for _, stmt := range stmts {
-		if use, ok := stmt.(*ast.UseStmt); ok {
-			database = use.DBName
+		switch s := stmt.(type) {
+		case *ast.UseStmt:
+			database = s.DBName
+		case *ast.CommitStmt:
+			commits = true
 		}
 		for _, table := range changedBy(stmt) {
 			in := table.Schema.O
@@ -290,14 +299,14 @@ func (r *Reader) refuseLoggedStatement(pos mysql.Position, header *replication.E
 				in = database
 			}
 			if _, ours := r.shapes[strings.ToLower(table.Name.O)]; ours && strings.EqualFold(in, r.conv.sourceDatabase) {
-				return domain.Unrecoverable("a change to %s.%s was logged as a statement and not as "+
+				return false, domain.Unrecoverable("a change to %s.%s was logged as a statement and not as "+
 					"rows (binlog_format other than ROW), so what it did cannot be read. Have the "+
 					"session that made it log rows, then delete this task and create it again to copy "+
 					"the table over", in, table.Name.O)
 			}
 		}
 	}
-	return nil
+	return commits, nil
 }
 
 // changedBy lists the tables an INSERT, UPDATE or DELETE may write to.

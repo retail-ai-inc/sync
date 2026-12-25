@@ -54,12 +54,12 @@ type Reader struct {
 	// shapesText the same as it is stored with a position.
 	shapes     map[string]*tracked
 	shapesText string
-	// closing is the position of the last statement seen after the open
-	// transaction's rows. Only used with Render; see endWithoutXID.
+	// closing is the position of the COMMIT seen after the open transaction's
+	// rows. Only used with Render; see endWithoutXID.
 	closing *closingAt
-	// statements counts the statements seen since the transaction opened. The
-	// first is its BEGIN.
-	statements int
+	// opened is where the event that opened the transaction ends. Its BEGIN
+	// starts there; an XA START takes that place without being reported.
+	opened uint32
 
 	canal *canal.Canal
 	conv  *MyEventHandler
@@ -124,7 +124,7 @@ const heartbeatEvery = 10 * time.Second
 // The context covers opening only: canal takes none, and the stream is stopped
 // by Close.
 func (r *Reader) Open(ctx context.Context, from domain.Position) error {
-	cfg, err := r.canalConfig()
+	cfg, err := r.canalConfig(ctx)
 	if err != nil {
 		return err
 	}
@@ -134,6 +134,11 @@ func (r *Reader) Open(ctx context.Context, from domain.Position) error {
 		return fmt.Errorf("connect to the source: %w", err)
 	}
 	r.canal = c
+	if r.Render != nil {
+		if err := markOmitted(c); err != nil {
+			return err
+		}
+	}
 	r.flavor = cfg.Flavor
 	r.source = dsn.Endpoint(r.Config.Type, r.Config.SourceConnection)
 
@@ -156,7 +161,7 @@ func (r *Reader) Open(ctx context.Context, from domain.Position) error {
 	// A starting stream begins outside any transaction, whatever the last one was
 	// doing.
 	r.inTransaction, r.ddlSharesTransaction = false, false
-	r.closing, r.statements = nil, 0
+	r.closing, r.opened = nil, 0
 	if err := r.loadShapes(ctx, stored.Shapes); err != nil {
 		return err
 	}
@@ -259,7 +264,7 @@ func (r *Reader) classify(err error) error {
 
 // canalConfig builds the stream's configuration, covering every database the
 // task maps.
-func (r *Reader) canalConfig() (*canal.Config, error) {
+func (r *Reader) canalConfig(ctx context.Context) (*canal.Config, error) {
 	cfg := canal.NewDefaultConfig()
 	if strings.EqualFold(r.Config.Type, "mariadb") {
 		cfg.Flavor = mysql.MariaDBFlavor
@@ -274,7 +279,9 @@ func (r *Reader) canalConfig() (*canal.Config, error) {
 	cfg.Addr = parsed.Addr
 	cfg.User = parsed.User
 	cfg.Password = parsed.Passwd
-	cfg.TLSConfig = tlsFor(parsed)
+	if cfg.TLSConfig, err = r.streamTLS(ctx, parsed); err != nil {
+		return nil, err
+	}
 	cfg.Dump.ExecutionPath = r.Config.DumpExecutionPath
 
 	// canal reports a synced position on this timer even when nothing changes,
@@ -432,20 +439,20 @@ func (r *Reader) renderRows(e *canal.RowsEvent) error {
 	}
 	whole := true
 	for _, row := range e.Rows {
-		if at == nil {
-			break
+		name := at.omitted(row)
+		if name == "" && at != nil {
+			name = at.missing(row)
 		}
-		name := at.missing(row)
 		if name == "" {
 			continue
 		}
 		whole = false
 		if e.Action != canal.DeleteAction {
-			return domain.Unrecoverable("a %s of %s arrived without a value for %s, which cannot be "+
-				"NULL. The session that made it logged only part of the row (binlog_row_image other "+
-				"than FULL), and the rest would be written as NULL over what is there. The row is "+
-				"only whole on the source: delete this task and create it again to copy the table "+
-				"over", e.Action, e.Table, name)
+			return domain.Unrecoverable("a %s of %s arrived without a value for %s. The session that "+
+				"made it logged only part of the row (binlog_row_image other than FULL), and the "+
+				"rest would be written as NULL over what is there. The row is only whole on the "+
+				"source: delete this task and create it again to copy the table over",
+				e.Action, e.Table, name)
 		}
 	}
 	if e.Header != nil && e.Header.Timestamp > 0 {
@@ -461,7 +468,7 @@ func (r *Reader) renderRows(e *canal.RowsEvent) error {
 	return nil
 }
 
-// closingAt is where a statement that may have closed a transaction stands.
+// closingAt is where the COMMIT that closed a transaction stands.
 type closingAt struct {
 	pos    mysql.Position
 	set    mysql.GTIDSet
@@ -471,11 +478,10 @@ type closingAt struct {
 // endWithoutXID deals with rows still waiting when the next transaction begins.
 //
 // A table without transactions ends its changes with a COMMIT, which canal
-// reports as a position like any other statement: a SAVEPOINT in the middle of
-// a transaction looks the same. Taking the first of them for the end recorded
-// half a transaction as a whole one, so the rows wait until it is plain that no
-// more are coming. An XA transaction ends its rows with neither. Its outcome
-// comes later, by itself, and canal does not pass it on.
+// reports as a position like any other statement. An XA transaction ends its
+// rows with neither that nor an XID: its outcome comes later, by itself, and
+// canal does not pass it on. A SAVEPOINT in one is reported just as a COMMIT is,
+// and taking it for one wrote rows that were then rolled back.
 func (r *Reader) endWithoutXID() error {
 	if r.Render == nil || len(r.tx) == 0 {
 		return nil
@@ -502,11 +508,14 @@ func (r *Reader) OnXID(header *replication.EventHeader, pos mysql.Position) erro
 // OnGTID marks the start of a source transaction: it carries no rows, but
 // everything until the matching XID belongs to one transaction and is no place
 // to record a position.
-func (r *Reader) OnGTID(_ *replication.EventHeader, e mysql.BinlogGTIDEvent) error {
+func (r *Reader) OnGTID(header *replication.EventHeader, e mysql.BinlogGTIDEvent) error {
 	if err := r.endWithoutXID(); err != nil {
 		return err
 	}
-	r.statements = 0
+	r.opened = 0
+	if header != nil {
+		r.opened = header.LogPos
+	}
 	r.inTransaction = true
 	// MySQL gives every DDL canal can parse a transaction of its own.
 	mariadb, ok := e.(*replication.MariadbGTIDEvent)
@@ -710,18 +719,19 @@ func (r *Reader) OnPosSynced(header *replication.EventHeader, pos mysql.Position
 		return nil
 	default:
 	}
-	if r.Render != nil && r.inTransaction && header != nil && header.EventType == replication.QUERY_EVENT {
-		if r.statements++; r.statements > 1 {
-			if err := r.refuseLoggedStatement(pos, header); err != nil {
-				return err
+	if r.Render != nil && (r.inTransaction || len(r.tx) > 0) && header != nil && header.EventType == replication.QUERY_EVENT {
+		commits, err := r.readStatement(pos, header)
+		if err != nil {
+			return err
+		}
+		if len(r.tx) > 0 {
+			if commits {
+				r.closing = &closingAt{pos: pos, set: set, header: header}
 			}
+			return nil
 		}
 	}
 	if len(r.tx) > 0 && r.Render != nil {
-		if header != nil && header.EventType == replication.QUERY_EVENT {
-			r.closing = &closingAt{pos: pos, set: set, header: header}
-			return nil
-		}
 		// A new log file: no transaction reaches from one into the next.
 		r.inTransaction = false
 		return r.endWithoutXID()
@@ -873,6 +883,46 @@ func opOf(query string) domain.Op {
 		return domain.OpDelete
 	}
 	return domain.OpSchema
+}
+
+// streamTLS decides how the stream's own connection is encrypted.
+//
+// "preferred" is the default for a source and means: encrypt when the server
+// can. The driver settles that while connecting and canal has nothing like it,
+// so the stream went in plaintext beside queries that were encrypted. The server
+// is asked over a connection of the driver's, and the stream does the same.
+func (r *Reader) streamTLS(ctx context.Context, parsed *mysqldriver.Config) (*tls.Config, error) {
+	if !strings.EqualFold(parsed.TLSConfig, "preferred") {
+		return tlsFor(parsed), nil
+	}
+	db, err := sql.Open("mysql", r.Config.SourceConnection)
+	if err != nil {
+		return nil, fmt.Errorf("connect to the source: %w", err)
+	}
+	defer db.Close()
+	cipher, err := cipherOf(ctx, db)
+	if err != nil {
+		return nil, err
+	}
+	if cipher == "" {
+		r.Logger.Warn("[MySQL] The source does not offer TLS, so the changes read from it are not " +
+			"encrypted on the way. Set tls=true to refuse such a source.")
+		return nil, nil
+	}
+	return tlsFor(&mysqldriver.Config{TLSConfig: "skip-verify"}), nil
+}
+
+// cipherOf reports what a connection is encrypted with, empty when it is not.
+func cipherOf(ctx context.Context, db *sql.DB) (string, error) {
+	var name, cipher string
+	err := db.QueryRowContext(ctx, "SHOW SESSION STATUS LIKE 'Ssl_cipher'").Scan(&name, &cipher)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil // a server built without TLS has no such status
+	}
+	if err != nil {
+		return "", fmt.Errorf("ask the source whether it encrypts connections: %w", err)
+	}
+	return cipher, nil
 }
 
 func tlsFor(cfg *mysqldriver.Config) *tls.Config {

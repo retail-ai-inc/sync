@@ -2,6 +2,8 @@ package mysql
 
 import (
 	"context"
+	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"strings"
 	"testing"
@@ -175,7 +177,7 @@ func changed(t *testing.T, r *Reader) {
 
 func reported(t *testing.T, r *Reader, kind replication.EventType, at uint32) {
 	t.Helper()
-	header := &replication.EventHeader{EventType: kind}
+	header := &replication.EventHeader{EventType: kind, LogPos: at, EventSize: 40}
 	if err := r.OnPosSynced(header, mysql.Position{Name: "b.1", Pos: at}, nil, false); err != nil {
 		t.Fatalf("OnPosSynced: %v", err)
 	}
@@ -202,8 +204,19 @@ func TestASavepointDoesNotEndATransaction(t *testing.T) {
 	}
 }
 
+// logging is a source whose binlog holds this statement wherever it is read.
+func logging(t *testing.T, statement string) *sql.DB {
+	t.Helper()
+	return (&fakeDB{replies: []reply{{
+		match:   "SHOW BINLOG EVENTS",
+		columns: []string{"Log_name", "Pos", "Event_type", "Server_id", "End_log_pos", "Info"},
+		rows:    [][]driver.Value{{"b.1", int64(60), "Query", int64(1), int64(100), statement}},
+	}}}).open(t)
+}
+
 func TestATableWithoutTransactionsIsHandedOverWhenTheNextChangeBegins(t *testing.T) {
 	r := documentReader(oneChange("k"))
+	r.Source = logging(t, "COMMIT")
 	began(t, r)
 	changed(t, r)
 	reported(t, r, replication.QUERY_EVENT, 100)
@@ -225,5 +238,87 @@ func TestRowsOfAnXATransactionStopTheTask(t *testing.T) {
 	}
 	if len(r.out) != 0 {
 		t.Error("rows that may have been rolled back were handed over")
+	}
+}
+
+// The savepoint is all that is reported after the rows, just as the COMMIT of a
+// table without transactions is.
+func TestASavepointDoesNotSettleAnXATransaction(t *testing.T) {
+	r := documentReader(oneChange("k"))
+	r.Source = logging(t, "SAVEPOINT `s1`")
+	began(t, r)
+	changed(t, r)
+	reported(t, r, replication.QUERY_EVENT, 100)
+	if err := r.OnGTID(nil, &replication.GTIDEvent{}); !errors.Is(err, domain.ErrUnrecoverable) {
+		t.Errorf("err = %v, want the task stopped", err)
+	}
+	if len(r.out) != 0 {
+		t.Error("rows that may have been rolled back were handed over")
+	}
+}
+
+func TestOnlyAStatementThatIsNotTheBeginIsLookedUp(t *testing.T) {
+	db := &fakeDB{replies: []reply{{match: "SHOW BINLOG EVENTS", err: errors.New("looked up")}}}
+	r := documentReader(oneChange("k"))
+	r.Source = db.open(t)
+	if err := r.OnGTID(&replication.EventHeader{LogPos: 60}, &replication.GTIDEvent{}); err != nil {
+		t.Fatalf("OnGTID: %v", err)
+	}
+	reported(t, r, replication.QUERY_EVENT, 100)
+	if db.wasAsked("SHOW BINLOG EVENTS") {
+		t.Error("the BEGIN of an ordinary transaction was looked up on the source")
+	}
+	// Something else stands where the BEGIN would, so this is not one.
+	header := &replication.EventHeader{EventType: replication.QUERY_EVENT, LogPos: 200, EventSize: 40}
+	if err := r.OnPosSynced(header, mysql.Position{Name: "b.1", Pos: 200}, nil, false); err == nil {
+		t.Error("a statement that is not the BEGIN was not looked up")
+	}
+}
+
+func TestTheStreamEncryptsWhenTheSourceCan(t *testing.T) {
+	for _, tt := range []struct {
+		name, want string
+		rows       [][]driver.Value
+	}{
+		{"encrypted", "TLS_AES_128_GCM_SHA256", [][]driver.Value{{"Ssl_cipher", "TLS_AES_128_GCM_SHA256"}}},
+		{"not encrypted", "", [][]driver.Value{{"Ssl_cipher", ""}}},
+		{"built without TLS", "", nil},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			db := &fakeDB{replies: []reply{{match: "Ssl_cipher",
+				columns: []string{"Variable_name", "Value"}, rows: tt.rows}}}
+			got, err := cipherOf(context.Background(), db.open(t))
+			if err != nil || got != tt.want {
+				t.Errorf("cipher = %q, %v, want %q", got, err, tt.want)
+			}
+		})
+	}
+}
+
+func TestARowWithAColumnLeftOutIsNotRendered(t *testing.T) {
+	r := documentReader(func(*canal.RowsEvent, bool) ([]*domain.Event, error) {
+		t.Error("the row was rendered")
+		return nil, nil
+	})
+	event := insertEvent("1", "a", "b")
+	event.Rows[0][2] = notLogged{}
+	if err := r.OnRow(event); !errors.Is(err, domain.ErrUnrecoverable) {
+		t.Errorf("err = %v, want the task stopped", err)
+	}
+}
+
+// A delete needs the key alone, unless the row has to be written from it.
+func TestADeletedRowWithAColumnLeftOutSaysItIsNotWhole(t *testing.T) {
+	r := documentReader(func(e *canal.RowsEvent, whole bool) ([]*domain.Event, error) {
+		if whole || e.Rows[0][2] != nil {
+			t.Errorf("whole = %v and row %v, want it marked as partial and the mark gone", whole, e.Rows[0])
+		}
+		return nil, nil
+	})
+	event := insertEvent("1", "a", "b")
+	event.Action = canal.DeleteAction
+	event.Rows[0][2] = notLogged{}
+	if err := r.OnRow(event); err != nil {
+		t.Fatalf("OnRow: %v", err)
 	}
 }

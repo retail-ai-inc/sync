@@ -148,6 +148,7 @@ Upon restart, the tool resumes from the stored state (resume token for MongoDB, 
 
 - MongoDB: MongoDB Change Streams require a replica set or sharded cluster. See [Convert Standalone to Replica Set](https://www.mongodb.com/docs/manual/tutorial/convert-standalone-to-replica-set/).
 - MySQL/MariaDB: MySQL/MariaDB binlog-based incremental sync requires ROW binlog format and `binlog_row_image=FULL`. With `MINIMAL` the binlog carries only the changed columns, which cannot be told apart from real NULLs, so a task refuses to start rather than write NULL over columns nobody touched.
+- MySQL/MariaDB connections use `tls=preferred` unless the task says otherwise: the queries and the binlog stream are both encrypted when the source offers TLS, without checking its certificate, and in plaintext when it does not (the log says so). Set `tls=true` to require TLS and check the certificate.
 - MySQL to MongoDB (task type `mysql-mongodb`): Each row becomes one document with the table's column names. The task must list its tables.
   - `DECIMAL` is stored as `Decimal128`, integers as `long`, and dates and times as UTC dates. A date holds milliseconds, so a `DATETIME` or `TIMESTAMP` finer than that also gets a `<column>Raw` field with the full text. A value with no exact equivalent stops the task.
   - The source account reads the database and its binlog, and writes one small table there, which keeps two tasks from replicating against each other. The target account needs `readWrite` on its database:
@@ -283,7 +284,7 @@ had a cap it did not have.
 | `SYNC_TOKEN_SECRET` | Signing secret for API tokens. Without it a generated one is used, so tokens do not survive a restart. |
 | `SYNC_FIELD_KEY` | 32-byte key, base64 or hex, that encrypts the fields a task marks `encrypted`. `SYNC_CONFIG_KEY` is used when this is unset. A task that marks a field `encrypted` and has neither will not start. |
 | `SYNC_PASSWORD_ITERATIONS` | Work factor for hashing the interface's own passwords. The default costs a noticeable fraction of a second per login; lower it only on slower hardware. |
-| `SYNC_LAG_ALERT_SECONDS` | Replication lag, in seconds, past which a task is reported as alerting. |
+| `SYNC_LAG_ALERT_SECONDS` | Replication lag, in seconds, past which a task is reported as alerting. A task that stops for good, or that runs and then stops three times within six hours, is reported whatever its lag. |
 | `SYNC_MONGO_NO_TRANSACTION` | `1` applies each MongoDB batch as a bare bulk write rather than inside a transaction. A batch interrupted part way is then applied in part while the position moves past it, so the target is quietly missing changes. It exists because a batch spanning shards is a two-phase commit and that cost is a measurement, not an opinion — set it only once the cost has been measured on the cluster in question, and run the consistency check while it is set. Startup warns whenever it is on. |
 | `SYNC_VERIFY_INTERVAL` | How often to compare each table against its source, e.g. `1h`. Unset means never. |
 | `SYNC_VERIFY_REPAIR` | `true` to also repair the differences the comparison finds, rather than only report them. |
