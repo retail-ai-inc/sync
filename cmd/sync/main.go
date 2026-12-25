@@ -122,6 +122,7 @@ func main() {
 	// edited through the API — so a new container had none, and every backup
 	// stopped until somebody happened to touch a job.
 	stopBackups := backupapp.StartBackupScheduler(ctx, log)
+	stopBackupReport := backupapp.StartBackupReport(ctx, log)
 	// What the control database already knows about the last run of each job.
 	// Nothing survives a restart in this process, so without this every job
 	// would read as never having run until its next one.
@@ -162,6 +163,7 @@ func main() {
 		log.Warn("Replication did not stop within the drain timeout")
 	}
 	stopBackups()
+	stopBackupReport()
 	log.Info("Program exited")
 }
 

@@ -165,7 +165,7 @@ Upon restart, the tool resumes from the stored state (resume token for MongoDB, 
   - Deletes are replicated unless the table sets `ignoreDeleteOps`. Set it for an archive.
   - The first copy reads small batches in primary key order and resumes where it stopped. Keep the source's binlog for longer than the copy takes.
   - When the source's binlog no longer reaches back to where the task stopped, the task stops and says so. Delete the task and create it again: it copies the table once more over the documents that are there and removes none. Rows that were written and cleared on the source while the task was stopped are in neither, so check for those first.
-  - With row count monitoring on, a table that names a date column is in the daily summary, as for MongoDB: at 00:05 JST yesterday's rows are counted on both sides and the result is sent to Slack. Name the column in the table's settings, and index it on the collection:
+  - With row count monitoring on, a table that names a date column is in the daily summary, as for MongoDB: yesterday's rows are counted on both sides and the result is part of the daily message to Slack. It is sent at 00:05 JST, or at the time set in the console. Name the column in the table's settings, and index it on the collection:
     `"countQuery": {"conditions": [{"table": "orders", "field": "order_date", "operator": "dateRange", "value": "daily"}]}`
   - The per-minute row counts, consistency checks and task progress do not cover this task type yet.
 - PostgreSQL: PostgreSQL incremental sync requires logical replication enabled with a replication slot.

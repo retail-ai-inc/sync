@@ -32,7 +32,9 @@ CREATE TABLE config_global (
     monitor_interval                  INTEGER DEFAULT 60,
     row_count_interval_seconds        INTEGER NOT NULL DEFAULT 3600,
     slackWebhookURL                   TEXT,
-    slackChannel                      TEXT
+    slackChannel                      TEXT,
+    daily_report_enabled              INTEGER NOT NULL DEFAULT 1,
+    daily_report_time                 TEXT    NOT NULL DEFAULT '00:05'
 );
 CREATE TABLE sync_tasks (
     id               INTEGER PRIMARY KEY AUTOINCREMENT,

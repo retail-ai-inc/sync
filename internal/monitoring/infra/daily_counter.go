@@ -19,15 +19,36 @@ import (
 )
 
 // LogYesterdayMySQLToMongoDBVolume is LogYesterdayMongoDBVolume for a task whose
-// source is MySQL: the same summary of the same day, under the same rules.
+// source is MySQL: the same summary of the same day, under the same rules. A table
+// whose count could not be taken is returned as failed, and the reason is in the log.
 func LogYesterdayMySQLToMongoDBVolume(ctx context.Context, sc config.SyncConfig, log *logrus.Logger,
-	yesterdayStart, yesterdayEnd time.Time) {
+	yesterdayStart, yesterdayEnd time.Time) (counts []DailyCount) {
+
+	srcDBName := dsn.GetDatabaseName(dsn.SourceType(sc.Type), sc.SourceConnection)
+	tgtDBName := dsn.GetDatabaseName(dsn.TargetType(sc.Type), sc.TargetConnection)
+	report := func(table config.TableMapping, srcCount, tgtCount int64) {
+		counts = append(counts, DailyCount{
+			TaskID: sc.ID,
+			Source: srcDBName + "." + table.SourceTable, Target: tgtDBName + "." + table.TargetTable,
+			SourceCount: srcCount, TargetCount: tgtCount,
+		})
+	}
+	unreachable := func() []DailyCount {
+		for _, mapping := range sc.Mappings {
+			for _, table := range mapping.Tables {
+				if field, err := domain.DailyField(table.SourceTable, table.CountQuery); field != "" || err != nil {
+					report(table, -1, -1)
+				}
+			}
+		}
+		return counts
+	}
 
 	source, err := sql.Open("mysql", sc.SourceConnection)
 	if err != nil {
 		log.WithError(err).WithField("sync_task_id", sc.ID).
 			Error("[Monitor] Failed to connect to source for daily summary")
-		return
+		return unreachable()
 	}
 	defer source.Close()
 
@@ -35,12 +56,9 @@ func LogYesterdayMySQLToMongoDBVolume(ctx context.Context, sc config.SyncConfig,
 	if err != nil {
 		log.WithError(err).WithField("sync_task_id", sc.ID).
 			Error("[Monitor] Failed to connect to target for daily summary")
-		return
+		return unreachable()
 	}
 	defer func() { _ = client.Disconnect(context.WithoutCancel(ctx)) }()
-
-	srcDBName := dsn.GetDatabaseName(dsn.SourceType(sc.Type), sc.SourceConnection)
-	tgtDBName := dsn.GetDatabaseName(dsn.TargetType(sc.Type), sc.TargetConnection)
 
 	for _, mapping := range sc.Mappings {
 		for _, table := range mapping.Tables {
@@ -56,6 +74,7 @@ func LogYesterdayMySQLToMongoDBVolume(ctx context.Context, sc config.SyncConfig,
 			field, err := domain.DailyField(table.SourceTable, table.CountQuery)
 			if err != nil {
 				log.WithError(err).WithFields(fields).Error("[Monitor] Could not take the daily summary")
+				report(table, -1, -1)
 				continue
 			}
 			if field == "" {
@@ -64,6 +83,7 @@ func LogYesterdayMySQLToMongoDBVolume(ctx context.Context, sc config.SyncConfig,
 			column, err := lookUpDailyColumn(ctx, source, srcDBName, table.SourceTable, field)
 			if err != nil {
 				log.WithError(err).WithFields(fields).Error("[Monitor] Could not take the daily summary")
+				report(table, -1, -1)
 				continue
 			}
 
@@ -86,10 +106,10 @@ func LogYesterdayMySQLToMongoDBVolume(ctx context.Context, sc config.SyncConfig,
 			fields["monitor_action"] = "daily_sync_summary"
 			log.WithFields(fields).Info("daily_sync_summary")
 
-			SendTableComparisonSlackNotification(ctx, sc, srcDBName, table.SourceTable, tgtDBName, table.TargetTable,
-				srcCount, tgtCount, yesterdayStart, log)
+			report(table, srcCount, tgtCount)
 		}
 	}
+	return counts
 }
 
 // dailyColumn is the date column a table is counted by.

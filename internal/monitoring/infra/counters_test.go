@@ -241,36 +241,19 @@ func TestTheMongoDBCounterPublishesMinusOneForAFailedCount(t *testing.T) {
 	}
 }
 
-// TestANegativeCountSkipsTheNotification records the guard that keeps a failed
-// count from being reported as a discrepancy: -1 is the counters' failure value,
-// and a notification built from it would claim a difference of billions.
-func TestANegativeCountSkipsTheNotification(t *testing.T) {
-	logger, out := captureLog()
-
-	// No database is configured, so reaching the configuration lookup would be
-	// fatal — the fact that this returns proves the guard runs first.
-	SendTableComparisonSlackNotification(context.Background(), config.SyncConfig{ID: 1},
-		"shop", "orders", "shop", "orders", -1, 5, time.Now(), logger)
-	SendTableComparisonSlackNotification(context.Background(), config.SyncConfig{ID: 1},
-		"shop", "orders", "shop", "orders", 5, -1, time.Now(), logger)
-
-	if out.Len() != 0 {
-		t.Errorf("output = %q, want nothing", out.String())
-	}
-}
-
-// TestAnUnconfiguredSlackIsSilent records that a task with no webhook produces
-// no notification and no complaint, so an operator who forgot to configure Slack
-// sees exactly what one whose counts always agree sees.
-func TestAnUnconfiguredSlackIsSilent(t *testing.T) {
+// TestADifferenceWithNoWebhookIsLogged keeps a difference that could not be sent
+// apart from a day on which there was nothing to say.
+func TestADifferenceWithNoWebhookIsLogged(t *testing.T) {
 	logger, out := captureLog()
 	seedGlobalConfig(t, "", "")
 
-	SendTableComparisonSlackNotification(context.Background(), config.SyncConfig{ID: 1},
-		"shop", "orders", "shop", "orders", 100, 90, time.Now(), logger)
-
-	if strings.Contains(out.String(), "notification sent") {
-		t.Errorf("output = %q, want no notification", out.String())
+	SendDailyReport(context.Background(), time.Now(), []DailyCount{{Source: "a.b", SourceCount: 1, TargetCount: 1}}, logger)
+	if out.Len() != 0 {
+		t.Errorf("output = %q, want nothing for a match", out.String())
+	}
+	SendDailyReport(context.Background(), time.Now(), []DailyCount{{Source: "a.b", SourceCount: 2, TargetCount: 1}}, logger)
+	if !strings.Contains(out.String(), "no Slack webhook") {
+		t.Errorf("output = %q, want the difference", out.String())
 	}
 }
 

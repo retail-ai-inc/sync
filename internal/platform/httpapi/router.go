@@ -57,6 +57,7 @@ func NewRouter() http.Handler {
 		r.Get("/sync/{id}/ddl-acknowledgements", replicationhttp.SyncDDLAcknowledgementsHandler)
 		r.Get("/changestreams/status", monitoringhttp.ChangeStreamsStatusHandler)
 		r.Get("/settings", SettingsHandler)
+		r.Get("/settings/notifications", NotificationsHandler)
 
 		r.Get("/backup", backuphttp.BackupListHandler)
 		r.Get("/backup/status/{taskId}", backuphttp.BackupStatusHandler)
@@ -79,6 +80,8 @@ func NewRouter() http.Handler {
 		r.Post("/tables/schema", dbinspect.GetTableSchemaHandler)
 
 		r.Put("/settings", UpdateSettingsHandler)
+		r.Put("/settings/notifications", UpdateNotificationsHandler)
+		r.Post("/settings/notifications/test", SendTestNotificationHandler)
 		r.Put("/oauth/{provider}/config", identityhttp.UpdateOAuthConfigHandler)
 
 		r.Post("/sync", replicationhttp.SyncCreateHandler)

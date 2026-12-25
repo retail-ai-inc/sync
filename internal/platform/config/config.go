@@ -126,6 +126,11 @@ type Config struct {
 	RowCountInterval time.Duration
 	SlackWebhookURL  string
 	SlackChannel     string
+	// DailyReport says whether the daily summary is sent to Slack. It is logged
+	// either way.
+	DailyReport bool
+	// DailyReportTime is when the daily report is sent, as "15:04" in Japan.
+	DailyReportTime string
 }
 
 type globalConfig struct {
@@ -135,6 +140,8 @@ type globalConfig struct {
 	RowCountInterval              time.Duration
 	SlackWebhookURL               string
 	SlackChannel                  string
+	DailyReport                   bool
+	DailyReportTime               string
 }
 
 type FieldSecurityItem struct {
@@ -179,6 +186,8 @@ func NewConfig() (*Config, error) {
 		RowCountInterval:              gcfg.RowCountInterval,
 		SlackWebhookURL:               gcfg.SlackWebhookURL,
 		SlackChannel:                  gcfg.SlackChannel,
+		DailyReport:                   gcfg.DailyReport,
+		DailyReportTime:               gcfg.DailyReportTime,
 	}, nil
 }
 
@@ -189,23 +198,33 @@ func loadGlobalConfig(db *sql.DB) (globalConfig, error) {
 	var rci int
 	var swu string
 	var sc string
+	var reportOn int
+	var report string
 	err := db.QueryRow(`
 SELECT enable_table_row_count_monitoring, log_level, monitor_interval,
        row_count_interval_seconds,
-       COALESCE(slackWebhookURL, ''), COALESCE(slackChannel, '')
+       COALESCE(slackWebhookURL, ''), COALESCE(slackChannel, ''),
+       daily_report_enabled, daily_report_time
 FROM config_global
 WHERE id=1
-`).Scan(&em, &ll, &mi, &rci, &swu, &sc)
+`).Scan(&em, &ll, &mi, &rci, &swu, &sc, &reportOn, &report)
 	if err != nil {
 		return globalConfig{}, fmt.Errorf("load config_global: %w", err)
+	}
+	webhook, err := secret.Default.Open(swu)
+	if err != nil {
+		// Replication does not wait on Slack, so this is reported and passed over.
+		logrus.WithError(err).Error("The Slack webhook could not be read, so no notification will be sent")
 	}
 	return globalConfig{
 		EnableTableRowCountMonitoring: (em != 0),
 		LogLevel:                      ll,
 		MonitorInterval:               time.Duration(mi) * time.Second,
 		RowCountInterval:              time.Duration(rci) * time.Second,
-		SlackWebhookURL:               swu,
+		SlackWebhookURL:               webhook,
 		SlackChannel:                  sc,
+		DailyReport:                   reportOn != 0,
+		DailyReportTime:               report,
 	}, nil
 }
 

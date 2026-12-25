@@ -72,8 +72,8 @@ func archive(t *testing.T, collection *mongo.Collection, field string, times ...
 }
 
 // summarise counts 9 March in Japan and returns "source/target", or "" when no
-// summary was written, with everything that was logged.
-func summarise(t *testing.T, sc config.SyncConfig) (counts, logged string) {
+// summary was written, with everything that was logged and what the report is given.
+func summarise(t *testing.T, sc config.SyncConfig) (counts, logged string, reported []infra.DailyCount) {
 	t.Helper()
 
 	jst := time.FixedZone("JST", 9*60*60)
@@ -81,7 +81,7 @@ func summarise(t *testing.T, sc config.SyncConfig) (counts, logged string) {
 	log.SetOutput(io.Discard)
 	hook := &entryHook{}
 	log.AddHook(hook)
-	infra.LogYesterdayMySQLToMongoDBVolume(context.Background(), sc, log,
+	reported = infra.LogYesterdayMySQLToMongoDBVolume(context.Background(), sc, log,
 		time.Date(2026, 3, 9, 0, 0, 0, 0, jst), time.Date(2026, 3, 9, 23, 59, 59, 999999999, jst))
 
 	for _, entry := range hook.entries {
@@ -90,7 +90,7 @@ func summarise(t *testing.T, sc config.SyncConfig) (counts, logged string) {
 			counts = fmt.Sprintf("%v/%v", entry.Data["src_yesterday_count"], entry.Data["tgt_yesterday_count"])
 		}
 	}
-	return counts, logged
+	return counts, logged, reported
 }
 
 func TestADateIsCountedForYesterdayAlone(t *testing.T) {
@@ -99,8 +99,12 @@ func TestADateIsCountedForYesterdayAlone(t *testing.T) {
 	day := func(d int) time.Time { return time.Date(2026, 3, d, 0, 0, 0, 0, time.UTC) }
 	archive(t, collection, "BookedOn", day(8), day(9), day(9), day(10))
 
-	if got, logged := summarise(t, sc); got != "3/2" {
+	got, logged, reported := summarise(t, sc)
+	if got != "3/2" {
 		t.Errorf("counted %q, want 3/2\n%s", got, logged)
+	}
+	if len(reported) != 1 || reported[0].SourceCount != 3 || reported[0].TargetCount != 2 {
+		t.Errorf("reported %+v, want one table with 3 and 2", reported)
 	}
 }
 
@@ -113,7 +117,7 @@ func TestATimeIsCountedInTheDayItFellOnInJapan(t *testing.T) {
 		time.Date(2026, 3, 8, 14, 59, 59, 999000000, time.UTC), time.Date(2026, 3, 8, 15, 0, 0, 0, time.UTC),
 		time.Date(2026, 3, 9, 14, 59, 59, 999000000, time.UTC), time.Date(2026, 3, 9, 15, 0, 0, 0, time.UTC))
 
-	if got, logged := summarise(t, sc); got != "2/2" {
+	if got, logged, _ := summarise(t, sc); got != "2/2" {
 		t.Errorf("counted %q, want 2/2\n%s", got, logged)
 	}
 }
@@ -122,8 +126,12 @@ func TestACountThatCannotBeMadeIsLoggedAndNotSummarised(t *testing.T) {
 	for field, want := range map[string]string{"Nowhere": "no column", "Memo": "not a date"} {
 		t.Run(field, func(t *testing.T) {
 			sc, _, _ := dailyPair(t, field)
-			if got, logged := summarise(t, sc); got != "" || !strings.Contains(logged, want) {
+			got, logged, reported := summarise(t, sc)
+			if got != "" || !strings.Contains(logged, want) {
 				t.Errorf("counted %q and logged %q, want only %q", got, logged, want)
+			}
+			if len(reported) != 1 || reported[0].SourceCount != -1 || reported[0].TargetCount != -1 {
+				t.Errorf("reported %+v, want the table as one that could not be counted", reported)
 			}
 		})
 	}
@@ -132,8 +140,8 @@ func TestACountThatCannotBeMadeIsLoggedAndNotSummarised(t *testing.T) {
 func TestATableWithNoDateColumnIsNotSummarised(t *testing.T) {
 	sc, _, _ := dailyPair(t, "BookedOn")
 	sc.Mappings[0].Tables[0].CountQuery = nil
-	if got, logged := summarise(t, sc); got != "" || logged != "" {
-		t.Errorf("counted %q and logged %q, want nothing", got, logged)
+	if got, logged, reported := summarise(t, sc); got != "" || logged != "" || len(reported) != 0 {
+		t.Errorf("counted %q, logged %q and reported %+v, want nothing", got, logged, reported)
 	}
 }
 
@@ -144,7 +152,7 @@ func TestTheDailySummaryCoversAMySQLToMongoDBTask(t *testing.T) {
 	hook := &entryHook{}
 	log.AddHook(hook)
 
-	logYesterdayDataVolume(context.Background(), &config.Config{SyncConfigs: []config.SyncConfig{sc}}, log)
+	logYesterdayDataVolume(context.Background(), time.Now(), []config.SyncConfig{sc}, log)
 
 	summaries := 0
 	for _, entry := range hook.entries {
