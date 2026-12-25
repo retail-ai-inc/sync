@@ -49,8 +49,13 @@ CREATE TABLE IF NOT EXISTS config_global (
     backup_report_enabled             INTEGER NOT NULL DEFAULT 0,
     backup_report_time                TEXT    NOT NULL DEFAULT '07:00',
     -- The last report time that was dealt with, in UTC. It keeps a restart from
-    -- sending a report twice or leaving it out.
-    backup_report_last                DATETIME
+    -- sending a report twice.
+    backup_report_last                DATETIME,
+    -- Until when a process has the next report to itself, in UTC. It ends by
+    -- itself, so that a process that goes away does not take the report with it.
+    backup_report_claimed_until       DATETIME,
+    -- Since when every run is in backup_runs, in UTC.
+    backup_runs_since                 DATETIME
 );
 
 CREATE TABLE IF NOT EXISTS sync_tasks (
@@ -198,6 +203,12 @@ WHERE NOT EXISTS (SELECT 1 FROM config_global WHERE id = 1)`); err != nil {
 	if err := addColumns(db); err != nil {
 		return err
 	}
+	// The first version to write backup_runs is the first to get here. What ran
+	// before then is not in it, and must not be taken for a run that was missed.
+	if _, err := db.Exec(`UPDATE config_global SET backup_runs_since = datetime('now')
+WHERE backup_runs_since IS NULL`); err != nil {
+		return fmt.Errorf("record the start of the backup history: %w", err)
+	}
 	return migrateBackupCredentials(db)
 }
 
@@ -243,6 +254,8 @@ var addedColumns = []struct{ table, column, definition string }{
 	{"config_global", "backup_report_enabled", "INTEGER NOT NULL DEFAULT 0"},
 	{"config_global", "backup_report_time", "TEXT NOT NULL DEFAULT '07:00'"},
 	{"config_global", "backup_report_last", "DATETIME"},
+	{"config_global", "backup_report_claimed_until", "DATETIME"},
+	{"config_global", "backup_runs_since", "DATETIME"},
 }
 
 // addColumns adds each of those columns if it is missing. SQLite has no ADD

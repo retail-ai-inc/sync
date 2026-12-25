@@ -4,14 +4,16 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/sirupsen/logrus"
+
+	"github.com/retail-ai-inc/sync/internal/platform/slack/slacktest"
 )
 
 type fakeConfig struct {
@@ -123,15 +125,14 @@ func TestIsConfigured(t *testing.T) {
 func posts(t *testing.T) (url string, sent *[]map[string]interface{}) {
 	t.Helper()
 	sent = &[]map[string]interface{}{}
-	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+	slacktest.Serve(t, func(_ http.ResponseWriter, r *http.Request) {
 		var payload map[string]interface{}
 		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
 			t.Errorf("the webhook was sent something that is not JSON: %v", err)
 		}
 		*sent = append(*sent, payload)
-	}))
-	t.Cleanup(server.Close)
-	return server.URL, sent
+	})
+	return slacktest.Webhook, sent
 }
 
 func attachment(t *testing.T, payload map[string]interface{}) map[string]interface{} {
@@ -197,13 +198,12 @@ func TestNamesAreShownInBoldOnRequest(t *testing.T) {
 // TestAnAlertThatCouldNotBeSentIsReported is the other half: an alert nobody
 // received must not read as one that was sent.
 func TestAnAlertThatCouldNotBeSentIsReported(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	slacktest.Serve(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
 		_, _ = w.Write([]byte("invalid_token"))
-	}))
-	t.Cleanup(server.Close)
+	})
 
-	n := NewSlackNotifier(server.URL, "#ops", quietLogger())
+	n := NewSlackNotifier(slacktest.Webhook, "#ops", quietLogger())
 
 	err := n.SendNotification(context.Background(), "the tokyo cluster is down", nil)
 	if err == nil {
@@ -253,15 +253,80 @@ func TestSendHelpersFormatTheirMessages(t *testing.T) {
 	}
 }
 
-// The errors of net/http quote the address, and this one is a credential.
+// The errors of net/http quote the address, and so may an answer. The webhook is
+// a credential.
 func TestTheWebhookIsNotInAnError(t *testing.T) {
-	var out bytes.Buffer
-	log := logrus.New()
-	log.SetOutput(&out)
-	for _, webhook := range []string{"https://127.0.0.1:1/services/SECRET", "https://host/\x7fSECRET"} {
-		err := NewSlackNotifier(webhook, "", log).SendNotification(context.Background(), "hello", nil)
-		if err == nil || strings.Contains(err.Error()+out.String(), "SECRET") {
-			t.Errorf("the error is %v, the log %s", err, out.String())
+	const secret = "SYNTHETIC"
+	for name, tc := range map[string]struct {
+		webhook, want string
+		handler       http.HandlerFunc
+	}{
+		"no answer": {slacktest.Webhook, "EOF", func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) }},
+		"an answer with the path": {slacktest.Webhook, "400 Bad Request", func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "cannot POST "+r.URL.Path, http.StatusBadRequest)
+		}},
+		"a code and the path": {slacktest.Webhook, "404 Not Found", func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "no_service "+r.URL.Path, http.StatusNotFound)
+		}},
+		"a status with the path": {slacktest.Webhook, "400 Bad Request", func(w http.ResponseWriter, r *http.Request) {
+			conn, _, err := w.(http.Hijacker).Hijack()
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer conn.Close()
+			_, _ = fmt.Fprintf(conn, "HTTP/1.1 400 %s\r\nContent-Length: 0\r\n\r\n", r.URL.Path)
+		}},
+		"a known code":     {slacktest.Webhook, "404 Not Found: no_service", func(w http.ResponseWriter, _ *http.Request) { http.Error(w, "no_service", http.StatusNotFound) }},
+		"not an address":   {WebhookPrefix + "\x7f" + secret, ErrNotSlack.Error(), nil},
+		"not one of Slack": {"https://example.com/" + secret, ErrNotSlack.Error(), nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			slacktest.Serve(t, tc.handler)
+			var out bytes.Buffer
+			log := logrus.New()
+			log.SetOutput(&out)
+			err := NewSlackNotifier(tc.webhook, "", log).SendNotification(context.Background(), "hello", nil)
+			if err == nil || !strings.HasSuffix(err.Error(), tc.want) || !strings.Contains(out.String(), tc.want) {
+				t.Errorf("the error is %v, the log %s, want both to end in %q", err, out.String(), tc.want)
+			}
+			if strings.Contains(fmt.Sprint(err)+out.String(), secret) {
+				t.Errorf("the webhook is in the error %v or the log %s", err, out.String())
+			}
+		})
+	}
+}
+
+func TestOnlyWebhooksOfSlackAreAccepted(t *testing.T) {
+	for webhook, ok := range map[string]bool{
+		slacktest.Webhook:                      true,
+		"http://hooks.slack.com/x":             false,
+		"https://hooks.slack.com":              false,
+		"https://hooks.slack.com:8443/x":       false,
+		"https://hooks.slack.com.example.com/": false,
+		"https://hooks.slack.com@example.com/": false,
+		"https://user@hooks.slack.com/x":       false,
+		"https://169.254.169.254/x":            false,
+		"":                                     false,
+	} {
+		if err := CheckWebhook(webhook); (err == nil) != ok {
+			t.Errorf("CheckWebhook(%q) = %v", webhook, err)
+		}
+	}
+}
+
+func TestARedirectIsNotFollowed(t *testing.T) {
+	for _, status := range []int{http.StatusFound, http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+		asked := 0
+		slacktest.Serve(t, func(w http.ResponseWriter, r *http.Request) {
+			// Even to Slack itself, so that following it would work.
+			if asked++; asked == 1 {
+				http.Redirect(w, r, WebhookPrefix+"elsewhere", status)
+			}
+		})
+		err := NewSlackNotifier(slacktest.Webhook, "", quietLogger()).SendNotification(context.Background(), "hello", nil)
+		if err == nil || asked != 1 {
+			t.Errorf("after a %d, %d requests were made and the error is %v", status, asked, err)
 		}
 	}
 }

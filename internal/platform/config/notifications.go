@@ -112,37 +112,58 @@ func SaveNotifications(n Notifications) error {
 	return nil
 }
 
-// ClaimBackupReport marks the report of that time as dealt with, and answers
-// whether this call was the one to do it. Two processes overlap during a rolling
-// update, and only one of them may send it.
-func ClaimBackupReport(at time.Time) (bool, error) {
+// ClaimBackupReport takes the report of that time for as long as the lease, and
+// answers when that ends. Two processes overlap during a rolling update, and only
+// one of them may send it. A claim is not a delivery: when the process that holds
+// one goes away, the report is free again once the lease has ended.
+func ClaimBackupReport(at time.Time, lease time.Duration) (until time.Time, mine bool, err error) {
 	db, err := sqlite.OpenSQLiteDB()
 	if err != nil {
-		return false, err
+		return time.Time{}, false, err
 	}
 	defer db.Close()
 
-	stamp := at.UTC().Format(storedTime)
-	result, err := db.Exec(`UPDATE config_global SET backup_report_last = ?
-		WHERE id = 1 AND COALESCE(backup_report_last, '') < ?`, stamp, stamp)
+	now := time.Now()
+	// The column holds whole seconds, and the holder has to stop no later.
+	until = now.Add(lease).Truncate(time.Second)
+	result, err := db.Exec(`UPDATE config_global SET backup_report_claimed_until = ?
+		WHERE id = 1 AND COALESCE(backup_report_last, '') < ? AND COALESCE(backup_report_claimed_until, '') <= ?`,
+		until.UTC().Format(storedTime), at.UTC().Format(storedTime), now.UTC().Format(storedTime))
 	if err != nil {
-		return false, fmt.Errorf("mark the backup report as sent: %w", err)
+		return time.Time{}, false, fmt.Errorf("claim the backup report: %w", err)
 	}
 	changed, err := result.RowsAffected()
-	return changed == 1, err
+	return until, changed == 1, err
 }
 
-// ReleaseBackupReport undoes a claim, so that a report that could not be sent
-// is tried again.
-func ReleaseBackupReport(at time.Time) error {
+// FinishBackupReport records that the report of that time was delivered, which
+// ends the claim on it as well.
+func FinishBackupReport(at time.Time) error {
 	db, err := sqlite.OpenSQLiteDB()
 	if err != nil {
 		return err
 	}
 	defer db.Close()
 
-	if _, err := db.Exec(`UPDATE config_global SET backup_report_last = ? WHERE id = 1 AND backup_report_last = ?`,
-		at.Add(-time.Second).UTC().Format(storedTime), at.UTC().Format(storedTime)); err != nil {
+	if _, err := db.Exec(`UPDATE config_global SET backup_report_claimed_until = NULL,
+		backup_report_last = MAX(COALESCE(backup_report_last, ''), ?) WHERE id = 1`,
+		at.UTC().Format(storedTime)); err != nil {
+		return fmt.Errorf("mark the backup report as sent: %w", err)
+	}
+	return nil
+}
+
+// ReleaseBackupReport gives up the claim that ends at a time, so that a report
+// that could not be sent is tried again at once.
+func ReleaseBackupReport(until time.Time) error {
+	db, err := sqlite.OpenSQLiteDB()
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+
+	if _, err := db.Exec(`UPDATE config_global SET backup_report_claimed_until = NULL
+		WHERE id = 1 AND backup_report_claimed_until = ?`, until.UTC().Format(storedTime)); err != nil {
 		return fmt.Errorf("release the backup report: %w", err)
 	}
 	return nil

@@ -38,7 +38,16 @@ func useTempJobDB(t *testing.T) *sql.DB {
 		t.Fatalf("open temp sqlite: %v", err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
+	// One that has kept the history for as long as any test looks back.
+	knowRunsSince(t, db, "2026-01-01 00:00:00")
 	return db
+}
+
+func knowRunsSince(t *testing.T, db *sql.DB, utc string) {
+	t.Helper()
+	if _, err := db.Exec(`UPDATE config_global SET backup_runs_since = ?`, utc); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // jobDBDir returns a throwaway directory that is removed on a best-effort

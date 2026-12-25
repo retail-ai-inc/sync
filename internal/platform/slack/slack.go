@@ -79,6 +79,30 @@ func (s *SlackNotifier) IsConfigured() bool {
 	return s.webhookURL != ""
 }
 
+// WebhookPrefix is where Slack takes the messages of a webhook.
+const WebhookPrefix = "https://hooks.slack.com/"
+
+// ErrNotSlack is a webhook that is not one of Slack's.
+var ErrNotSlack = errors.New("the webhook does not start with " + WebhookPrefix)
+
+// CheckWebhook refuses an address that is not Slack's. It is asked when a webhook
+// is saved and again whenever one is used, because one may have been stored
+// before there was a check. Any other address would have this server post to,
+// and answer from, hosts that only it can reach.
+func CheckWebhook(webhook string) error {
+	parsed, err := url.Parse(webhook)
+	if err != nil || !strings.HasPrefix(webhook, WebhookPrefix) ||
+		parsed.Host != "hooks.slack.com" || parsed.User != nil {
+		return ErrNotSlack
+	}
+	return nil
+}
+
+// client does not follow a redirect, which could lead away from Slack.
+var client = &http.Client{
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+}
+
 // slackText escapes the three characters Slack gives a meaning to.
 var slackText = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
 
@@ -94,6 +118,10 @@ func (s *SlackNotifier) SendNotification(ctx context.Context, message string, op
 		// that one is reported.
 		s.logger.Debugf("[Slack] Notification skipped - no webhook configured: %s", message)
 		return nil
+	}
+	if err := CheckWebhook(s.webhookURL); err != nil {
+		s.logger.Errorf("[Slack] Failed to send notification: %v", err)
+		return fmt.Errorf("send the Slack notification: %w", err)
 	}
 	if opts == nil {
 		opts = &SlackNotificationOptions{AlertType: SlackAlertGood}
@@ -162,7 +190,7 @@ func (s *SlackNotifier) SendNotification(ctx context.Context, message string, op
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		err = withoutURL(err)
 		s.logger.Errorf("[Slack] Failed to send notification: %v", err)
@@ -172,8 +200,9 @@ func (s *SlackNotifier) SendNotification(ctx context.Context, message string, op
 
 	answer, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 	if resp.StatusCode != http.StatusOK {
-		s.logger.Errorf("[Slack] Failed to send notification: %s: %s", resp.Status, answer)
-		return fmt.Errorf("send the Slack notification: %s: %s", resp.Status, answer)
+		why := refusal(resp.StatusCode, answer)
+		s.logger.Errorf("[Slack] Failed to send notification: %s", why)
+		return fmt.Errorf("send the Slack notification: %s", why)
 	}
 
 	s.logger.Infof("[Slack] Notification sent successfully")
@@ -236,6 +265,35 @@ func (s *SlackNotifier) SendBackupStatus(ctx context.Context, backupType, tableN
 		AlertType: SlackAlertGood,
 		Trigger:   fmt.Sprintf("%s-backup", strings.ToLower(backupType)),
 	})
+}
+
+// refusals are the answers Slack documents for a webhook.
+var refusals = map[string]bool{
+	"action_prohibited":                 true,
+	"channel_is_archived":               true,
+	"channel_not_found":                 true,
+	"invalid_payload":                   true,
+	"invalid_token":                     true,
+	"no_active_hooks":                   true,
+	"no_service":                        true,
+	"no_service_id":                     true,
+	"no_team":                           true,
+	"no_text":                           true,
+	"posting_to_general_channel_denied": true,
+	"team_disabled":                     true,
+	"too_many_attachments":              true,
+	"user_not_found":                    true,
+}
+
+// refusal says why a message was not taken. Only an answer known to be Slack's
+// is repeated: any other text, the reason beside the status included, may quote
+// the address, which is a credential.
+func refusal(status int, answer []byte) string {
+	why := strings.TrimSpace(fmt.Sprintf("%d %s", status, http.StatusText(status)))
+	if code := strings.TrimSpace(string(answer)); refusals[code] {
+		why += ": " + code
+	}
+	return why
 }
 
 // withoutURL drops the address from an error of net/http. The webhook is a
