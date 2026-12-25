@@ -136,18 +136,20 @@ func ClaimBackupReport(at time.Time, lease time.Duration) (until time.Time, mine
 	return until, changed == 1, err
 }
 
-// FinishBackupReport records that the report of that time was delivered, which
-// ends the claim on it as well.
-func FinishBackupReport(at time.Time) error {
+// FinishBackupReport records that the report of that time was delivered, and
+// gives up the claim that ends at until. One that finishes late, after its claim
+// ran out, leaves the claim of another alone.
+func FinishBackupReport(at, until time.Time) error {
 	db, err := sqlite.OpenSQLiteDB()
 	if err != nil {
 		return err
 	}
 	defer db.Close()
 
-	if _, err := db.Exec(`UPDATE config_global SET backup_report_claimed_until = NULL,
+	if _, err := db.Exec(`UPDATE config_global SET
+		backup_report_claimed_until = NULLIF(backup_report_claimed_until, ?),
 		backup_report_last = MAX(COALESCE(backup_report_last, ''), ?) WHERE id = 1`,
-		at.UTC().Format(storedTime)); err != nil {
+		until.UTC().Format(storedTime), at.UTC().Format(storedTime)); err != nil {
 		return fmt.Errorf("mark the backup report as sent: %w", err)
 	}
 	return nil

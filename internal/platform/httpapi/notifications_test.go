@@ -102,11 +102,14 @@ func TestAnOlderConsoleLeavesTheBackupReportAlone(t *testing.T) {
 
 func TestATestMessageUsesTheStoredWebhookAndTheChannelSent(t *testing.T) {
 	admin, _ := withUsers(t)
-	status, posted := http.StatusOK, ""
+	status, posted, location := http.StatusOK, "", ""
 	answer := "channel_not_found"
 	slacktest.Serve(t, func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		posted = string(body)
+		if location != "" {
+			w.Header().Set("Location", location)
+		}
 		w.WriteHeader(status)
 		_, _ = w.Write([]byte(answer))
 	})
@@ -129,6 +132,11 @@ func TestATestMessageUsesTheStoredWebhookAndTheChannelSent(t *testing.T) {
 	if rec := call(t, http.MethodPost, path, body, admin); rec.Code != http.StatusBadGateway ||
 		!strings.Contains(rec.Body.String(), "404 Not Found") || strings.Contains(rec.Body.String(), "SYNTHETIC") {
 		t.Errorf("for an answer that quotes the webhook, POST = %d: %s", rec.Code, rec.Body)
+	}
+	status, location = http.StatusFound, "https://hooks.slack.com:bad/services/T0/B0/SYNTHETIC"
+	if rec := call(t, http.MethodPost, path, body, admin); rec.Code != http.StatusBadGateway ||
+		!strings.Contains(rec.Body.String(), "could not be read") || strings.Contains(rec.Body.String(), "SYNTHETIC") {
+		t.Errorf("for a redirect that cannot be read, POST = %d: %s", rec.Code, rec.Body)
 	}
 	if got, err := config.LoadNotifications(); err != nil || got != stored {
 		t.Errorf("the test changed the settings to %+v, %v", got, err)

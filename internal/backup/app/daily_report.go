@@ -101,7 +101,7 @@ func sendReportWhenDue(ctx context.Context, now time.Time, log *logrus.Logger) {
 		alert = slack.SlackAlertWarning
 	}
 	if message == "" {
-		finishReport(at, log)
+		finishReport(at, until, log)
 		return
 	}
 	// Nothing is posted after the claim has ended, when it may be another's.
@@ -118,12 +118,12 @@ func sendReportWhenDue(ctx context.Context, now time.Time, log *logrus.Logger) {
 		}
 		return
 	}
-	finishReport(at, log)
+	finishReport(at, until, log)
 	log.Info("[Backup] Backup report sent to Slack")
 }
 
-func finishReport(at time.Time, log *logrus.Logger) {
-	if err := config.FinishBackupReport(at); err != nil {
+func finishReport(at, until time.Time, log *logrus.Logger) {
+	if err := config.FinishBackupReport(at, until); err != nil {
 		log.Errorf("[Backup] The backup report may be sent again: %v", err)
 	}
 }

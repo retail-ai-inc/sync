@@ -3,10 +3,12 @@ package slack
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"sort"
@@ -186,15 +188,15 @@ func (s *SlackNotifier) SendNotification(ctx context.Context, message string, op
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.webhookURL, bytes.NewReader(body))
 	if err != nil {
-		return fmt.Errorf("build the Slack request: %w", withoutURL(err))
+		return fmt.Errorf("build the Slack request: %s", failure(err))
 	}
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := client.Do(req)
 	if err != nil {
-		err = withoutURL(err)
-		s.logger.Errorf("[Slack] Failed to send notification: %v", err)
-		return fmt.Errorf("send the Slack notification: %w", err)
+		why := failure(err)
+		s.logger.Errorf("[Slack] Failed to send notification: %s", why)
+		return fmt.Errorf("send the Slack notification: %s", why)
 	}
 	defer resp.Body.Close()
 
@@ -296,14 +298,31 @@ func refusal(status int, answer []byte) string {
 	return why
 }
 
-// withoutURL drops the address from an error of net/http. The webhook is a
-// credential, and these errors end up in the log.
-func withoutURL(err error) error {
-	var failed *url.Error
-	if errors.As(err, &failed) {
-		return failed.Err
+// failure says why a request got no answer. The text of the error is never
+// repeated: at any depth it may quote the address, or what the other side sent,
+// and the webhook is a credential.
+func failure(err error) string {
+	var (
+		network     net.Error
+		lookup      *net.DNSError
+		certificate *tls.CertificateVerificationError
+		connection  *net.OpError
+	)
+	switch {
+	case errors.Is(err, context.Canceled):
+		return "the request was cancelled"
+	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &network) && network.Timeout():
+		return "there was no answer in time"
+	case errors.As(err, &lookup):
+		return "the host was not found"
+	case errors.As(err, &certificate):
+		return "the certificate was not accepted"
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+		return "the connection was closed without an answer"
+	case errors.As(err, &connection):
+		return "the connection failed"
 	}
-	return err
+	return "the request failed or its answer could not be read"
 }
 
 // Bold marks a name in a message sent with the Bold option. Slack has no way to

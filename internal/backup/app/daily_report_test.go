@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -349,6 +350,60 @@ func TestAReportOutlivesTheProcessThatClaimedIt(t *testing.T) {
 			t.Errorf("at %s %d reports had been sent, want one", clock, posted)
 		}
 	}
+}
+
+// The claim of a process runs out while it posts, the report is moved, and
+// another process claims it. The first one finishing must not free that claim,
+// whether it had something to post or not.
+func TestALateFinishLeavesTheClaimOfAnother(t *testing.T) {
+	day := time.Now().In(japan).AddDate(0, 0, 2).Format("2006-01-02 ")
+	moved := tokyo(day + "07:05")
+	takeOver := func(t *testing.T, db *sql.DB) {
+		t.Helper()
+		// Claims are told apart by the second they end in. A real one lasts for
+		// minutes before another can follow.
+		time.Sleep(1100 * time.Millisecond)
+		if _, err := db.Exec(`UPDATE config_global SET backup_report_claimed_until = datetime('now', '-1 second')`); err != nil {
+			t.Error(err)
+		}
+		if _, mine, err := config.ClaimBackupReport(moved, reportLease); err != nil || !mine {
+			t.Errorf("the moved report is not claimed: %v, %v", mine, err)
+		}
+	}
+	stillHeld := func(t *testing.T) {
+		t.Helper()
+		if _, mine, err := config.ClaimBackupReport(moved, reportLease); err != nil || mine {
+			t.Errorf("the claim of another was given up: %v, %v", mine, err)
+		}
+	}
+
+	t.Run("posted", func(t *testing.T) {
+		db := useTempJobDB(t)
+		insertJob(t, db, 1, `{"name":"orders","schedule":"0 1 * * *"}`)
+		posted := 0
+		slacktest.Serve(t, func(http.ResponseWriter, *http.Request) {
+			posted++
+			takeOver(t, db)
+		})
+		reportsDue(t)("07:01")
+		if posted != 1 {
+			t.Fatalf("posted %d reports, want one", posted)
+		}
+		stillHeld(t)
+	})
+	t.Run("nothing to post", func(t *testing.T) {
+		db := useTempJobDB(t)
+		at := tokyo(day + "07:00")
+		until, mine, err := config.ClaimBackupReport(at, reportLease)
+		if err != nil || !mine {
+			t.Fatalf("the report is not claimed: %v, %v", mine, err)
+		}
+		takeOver(t, db)
+		log := logrus.New()
+		log.SetOutput(io.Discard)
+		finishReport(at, until, log)
+		stillHeld(t)
+	})
 }
 
 func TestOverlappingProcessesSendOneReport(t *testing.T) {

@@ -3,10 +3,14 @@ package slack
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -261,7 +265,20 @@ func TestTheWebhookIsNotInAnError(t *testing.T) {
 		webhook, want string
 		handler       http.HandlerFunc
 	}{
-		"no answer": {slacktest.Webhook, "EOF", func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) }},
+		"no answer": {slacktest.Webhook, "closed without an answer", func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) }},
+		"a redirect that cannot be read": {slacktest.Webhook, "could not be read", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Location", "https://hooks.slack.com:bad"+r.URL.Path)
+			w.WriteHeader(http.StatusFound)
+		}},
+		"an answer that is not HTTP": {slacktest.Webhook, "could not be read", func(w http.ResponseWriter, r *http.Request) {
+			conn, _, err := w.(http.Hijacker).Hijack()
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer conn.Close()
+			_, _ = fmt.Fprintf(conn, "%s\r\n\r\n", r.URL.Path)
+		}},
 		"an answer with the path": {slacktest.Webhook, "400 Bad Request", func(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "cannot POST "+r.URL.Path, http.StatusBadRequest)
 		}},
@@ -294,6 +311,36 @@ func TestTheWebhookIsNotInAnError(t *testing.T) {
 				t.Errorf("the webhook is in the error %v or the log %s", err, out.String())
 			}
 		})
+	}
+}
+
+// Whatever an error says, and however deep, only what kind it is gets out.
+func TestAFailedRequestIsNamedByItsKind(t *testing.T) {
+	quoting := errors.New(slacktest.Webhook)
+	for want, err := range map[string]error{
+		"the request was cancelled":                          fmt.Errorf("%w: %w", quoting, context.Canceled),
+		"there was no answer in time":                        fmt.Errorf("%w: %w", quoting, context.DeadlineExceeded),
+		"the host was not found":                             &net.OpError{Op: "dial", Err: &net.DNSError{Err: slacktest.Webhook, Name: slacktest.Webhook}},
+		"the certificate was not accepted":                   &tls.CertificateVerificationError{Err: quoting},
+		"the connection was closed without an answer":        fmt.Errorf("%w: %w", quoting, io.ErrUnexpectedEOF),
+		"the connection failed":                              &net.OpError{Op: "dial", Err: quoting},
+		"the request failed or its answer could not be read": quoting,
+	} {
+		if got := failure(&url.Error{Op: "Post", URL: slacktest.Webhook, Err: err}); got != want {
+			t.Errorf("failure(%v) = %q, want %q", err, got, want)
+		}
+	}
+}
+
+func TestARequestThatTakesTooLongSaysSo(t *testing.T) {
+	answer := make(chan struct{})
+	slacktest.Serve(t, func(http.ResponseWriter, *http.Request) { <-answer })
+	defer close(answer)
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	err := NewSlackNotifier(slacktest.Webhook, "", quietLogger()).SendNotification(ctx, "hello", nil)
+	if err == nil || !strings.HasSuffix(err.Error(), "there was no answer in time") {
+		t.Errorf("err = %v", err)
 	}
 }
 

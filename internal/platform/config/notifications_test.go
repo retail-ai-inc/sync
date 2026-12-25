@@ -145,7 +145,7 @@ func TestABackupReportIsClaimedByOne(t *testing.T) {
 	}
 
 	// A delivery is final, and the next day has a report of its own.
-	if err := FinishBackupReport(at); err != nil {
+	if err := FinishBackupReport(at, until); err != nil {
 		t.Fatal(err)
 	}
 	if _, mine := claimed(t, at, time.Minute); mine {
@@ -153,6 +153,54 @@ func TestABackupReportIsClaimedByOne(t *testing.T) {
 	}
 	if _, mine := claimed(t, at.Add(24*time.Hour), time.Minute); !mine {
 		t.Error("the report of the next day is not to be had")
+	}
+}
+
+// The time of the report may be moved while one is being sent, so the claim after
+// it can be for another report.
+func TestALateFinishLeavesTheNextClaimAlone(t *testing.T) {
+	t.Setenv("SYNC_DB_PATH", filepath.Join(t.TempDir(), "sync.db"))
+	at := time.Now().Truncate(time.Second)
+	moved := at.Add(5 * time.Minute)
+	old, first := claimed(t, at, 0)
+	until, second := claimed(t, moved, time.Minute)
+	if !first || !second {
+		t.Fatalf("claimed by the first %v, by the second %v", first, second)
+	}
+
+	if err := FinishBackupReport(at, old); err != nil {
+		t.Fatal(err)
+	}
+	if _, third := claimed(t, moved, time.Minute); third {
+		t.Fatal("a late finish gave up the claim after it")
+	}
+
+	// Its own finish does end it, and the delivery of the first is on record.
+	if err := FinishBackupReport(moved, until); err != nil {
+		t.Fatal(err)
+	}
+	if _, mine := claimed(t, moved, time.Minute); mine {
+		t.Error("a report that was delivered is claimed again")
+	}
+	if _, mine := claimed(t, moved.Add(24*time.Hour), time.Minute); !mine {
+		t.Error("a finish did not end its own claim")
+	}
+}
+
+// A late finish still counts as a delivery.
+func TestALateFinishIsRecorded(t *testing.T) {
+	t.Setenv("SYNC_DB_PATH", filepath.Join(t.TempDir(), "sync.db"))
+	at := time.Now().Truncate(time.Second)
+	old, _ := claimed(t, at, 0)
+	next, _ := claimed(t, at, time.Minute)
+	if err := FinishBackupReport(at, old); err != nil {
+		t.Fatal(err)
+	}
+	if err := ReleaseBackupReport(next); err != nil {
+		t.Fatal(err)
+	}
+	if _, mine := claimed(t, at, time.Minute); mine {
+		t.Error("a report that was delivered late is claimed again")
 	}
 }
 
