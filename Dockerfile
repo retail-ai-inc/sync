@@ -69,10 +69,6 @@ ENV SYNC_DB_PATH=/mnt/state/sync.db
 # Copy the UI files
 COPY --from=builder /app/ui/dist /app/ui/dist
 
-# Copy the cloudbuild.sh script for Slack notifications
-COPY cloudbuild.sh /app/cloudbuild.sh
-RUN chmod +x /app/cloudbuild.sh
-
 # Copy and setup the startup script
 COPY start.sh /app/start.sh
 RUN chmod +x /app/start.sh
