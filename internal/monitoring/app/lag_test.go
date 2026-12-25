@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"strconv"
 	"strings"
@@ -345,5 +346,93 @@ func TestALagAlertNamesTheTwoSides(t *testing.T) {
 	said := strings.Join(n.messages, "\n")
 	if !strings.Contains(said, "Source: tokyo:3306/shop") || !strings.Contains(said, "Target: osaka:3306/shop") {
 		t.Errorf("said %q, want both sides named", said)
+	}
+}
+
+// fallingFor plays a task that runs for a while, fails and is started again,
+// with the supervisor's waits, and returns what is said over the given time.
+func fallingFor(t *testing.T, id int, runs, watched time.Duration) []string {
+	t.Helper()
+
+	labels := metrics.Labels{"task": strconv.Itoa(id), "engine": "mysql-mongodb"}
+	t.Cleanup(func() { metrics.Default.Forget(labels) })
+	n := &recordingNotifier{configured: true}
+	tasks := []config.SyncConfig{{ID: id, Enable: true, Type: "mysql-mongodb", TaskName: "ledger",
+		SourceConnection: "u:hunter2@tcp(tokyo:3306)/shop"}}
+	last, down, falls := map[string]time.Time{}, map[string]time.Time{}, map[string]*fallRecord{}
+
+	start := time.Now()
+	wait, startedAt, next := 10*time.Second, start, start
+	for now := start; now.Sub(start) <= watched; now = now.Add(time.Second) {
+		up := now.Sub(startedAt) < runs
+		if !up && !now.Before(next) {
+			metrics.CountRestart(labels)
+			startedAt, next, up = now, now.Add(wait), true
+			wait = min(2*wait, 5*time.Minute)
+		}
+		metrics.SetTaskUp(labels, up)
+		if now.Sub(start)%lagCheckInterval == 0 {
+			checkStopped(context.Background(), n, quiet(), tasks, last, down, now)
+			checkFalling(context.Background(), n, quiet(), tasks, last, falls, now)
+		}
+	}
+	return n.messages
+}
+
+func TestATaskThatRunsForAWhileBeforeItFailsIsReported(t *testing.T) {
+	for i, tt := range []struct{ runs, within time.Duration }{
+		{61 * time.Second, 30 * time.Minute},
+		{200 * time.Second, 30 * time.Minute},
+		{20 * time.Minute, 65 * time.Minute},
+		{90 * time.Minute, 5 * time.Hour},
+	} {
+		said := fallingFor(t, 9200+i, tt.runs, tt.within)
+		if len(said) == 0 {
+			t.Errorf("a task that fails every %v was not reported in %v", tt.runs, tt.within)
+			continue
+		}
+		for _, want := range []string{"keeps stopping", fmt.Sprintf("Task: %d", 9200+i), "tokyo:3306/shop"} {
+			if !strings.Contains(said[0], want) {
+				t.Errorf("message %q does not carry %q", said[0], want)
+			}
+		}
+		if strings.Contains(said[0], "hunter2") {
+			t.Error("the message carries a password")
+		}
+	}
+}
+
+func TestATaskThatRecoversIsNotReportedAsFalling(t *testing.T) {
+	labels := metrics.Labels{"task": "9210", "engine": "mysql"}
+	t.Cleanup(func() { metrics.Default.Forget(labels) })
+	n := &recordingNotifier{configured: true}
+	tasks := []config.SyncConfig{{ID: 9210, Enable: true, Type: "mysql"}}
+	falls, last, now := map[string]*fallRecord{}, map[string]time.Time{}, time.Now()
+	check := func(up bool, restarts int) {
+		for range restarts {
+			metrics.CountRestart(labels)
+		}
+		metrics.SetTaskUp(labels, up)
+		checkFalling(context.Background(), n, quiet(), tasks, last, falls, now)
+		now = now.Add(lagCheckInterval)
+	}
+
+	check(true, 0)
+	for range 6 { // one outage, with the task started again and again
+		check(false, 2)
+	}
+	for range 60 {
+		check(true, 0)
+	}
+	check(true, 1) // a second stop, an hour later
+	if len(n.messages) != 0 {
+		t.Errorf("two stops an hour apart were reported: %q", n.messages)
+	}
+
+	now = now.Add(fallWindow)
+	check(true, 1)
+	check(true, 1)
+	if len(n.messages) != 0 {
+		t.Errorf("stops from before the window were counted: %q", n.messages)
 	}
 }
