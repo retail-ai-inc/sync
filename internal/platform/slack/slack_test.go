@@ -8,9 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	stdlog "log"
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -320,7 +322,7 @@ func TestAFailedRequestIsNamedByItsKind(t *testing.T) {
 	for want, err := range map[string]error{
 		"the request was cancelled":                          fmt.Errorf("%w: %w", quoting, context.Canceled),
 		"there was no answer in time":                        fmt.Errorf("%w: %w", quoting, context.DeadlineExceeded),
-		"the host was not found":                             &net.OpError{Op: "dial", Err: &net.DNSError{Err: slacktest.Webhook, Name: slacktest.Webhook}},
+		"the host could not be looked up":                    &net.OpError{Op: "dial", Err: &net.DNSError{Err: slacktest.Webhook, Name: slacktest.Webhook}},
 		"the certificate was not accepted":                   &tls.CertificateVerificationError{Err: quoting},
 		"the connection was closed without an answer":        fmt.Errorf("%w: %w", quoting, io.ErrUnexpectedEOF),
 		"the connection failed":                              &net.OpError{Op: "dial", Err: quoting},
@@ -329,6 +331,38 @@ func TestAFailedRequestIsNamedByItsKind(t *testing.T) {
 		if got := failure(&url.Error{Op: "Post", URL: slacktest.Webhook, Err: err}); got != want {
 			t.Errorf("failure(%v) = %q, want %q", err, got, want)
 		}
+	}
+	slow := &net.OpError{Op: "dial", Err: &net.DNSError{Err: "timeout", IsTimeout: true}}
+	if got := failure(&url.Error{Op: "Post", URL: slacktest.Webhook, Err: slow}); got != "there was no answer in time" {
+		t.Errorf("a lookup that took too long is %q", got)
+	}
+}
+
+// net/http has a log of its own, for what it finds on a connection it kept.
+func TestWhatFollowsAnAnswerIsNotLogged(t *testing.T) {
+	var out bytes.Buffer
+	stdlog.SetOutput(&out)
+	t.Cleanup(func() { stdlog.SetOutput(os.Stderr) })
+	slacktest.Serve(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer conn.Close()
+		_, _ = fmt.Fprint(conn, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+		time.Sleep(50 * time.Millisecond)
+		_, _ = fmt.Fprint(conn, r.URL.Path)
+	})
+	if err := NewSlackNotifier(slacktest.Webhook, "", quietLogger()).SendNotification(context.Background(), "hello", nil); err != nil {
+		t.Fatal(err)
+	}
+	// Long enough for the rest to arrive.
+	time.Sleep(200 * time.Millisecond)
+	stdlog.SetOutput(os.Stderr)
+	if strings.Contains(out.String(), "SYNTHETIC") {
+		t.Errorf("the webhook is in the log: %s", out.String())
 	}
 }
 

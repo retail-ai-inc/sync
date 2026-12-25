@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"regexp"
 	"strings"
@@ -58,13 +59,18 @@ func refuseNotifications(w http.ResponseWriter, status int, message string) {
 // NotificationsHandler GET /api/settings/notifications
 func NotificationsHandler(w http.ResponseWriter, r *http.Request) {
 	stored, err := config.LoadNotifications()
-	if err != nil {
+	unreadable := errors.Is(err, config.ErrWebhookUnreadable)
+	if err != nil && !unreadable {
 		refuseNotifications(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeStatus(w, http.StatusOK, map[string]interface{}{
-		"success": true, "data": notificationsBodyOf(stored),
-	})
+	body := notificationsBodyOf(stored)
+	if unreadable {
+		// There is one, and this page is where it is replaced.
+		logrus.Warnf("[Settings] %v", err)
+		body.SlackWebhookURL = httpx.RedactedPassword
+	}
+	writeStatus(w, http.StatusOK, map[string]interface{}{"success": true, "data": body})
 }
 
 // UpdateNotificationsHandler PUT /api/settings/notifications
@@ -75,16 +81,13 @@ func UpdateNotificationsHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Read only when something of it is kept. A webhook that can no longer be
-	// decrypted fails here, and sending a new one has to work then.
-	var stored config.Notifications
-	if body.BackupReport == nil || body.BackupReportTime == nil ||
-		strings.TrimSpace(body.SlackWebhookURL) == httpx.RedactedPassword {
-		var err error
-		if stored, err = config.LoadNotifications(); err != nil {
-			refuseNotifications(w, http.StatusInternalServerError, err.Error())
-			return
-		}
+	// A webhook that can no longer be decrypted cannot be kept, and sending a new
+	// one has to work then.
+	keepsWebhook := strings.TrimSpace(body.SlackWebhookURL) == httpx.RedactedPassword
+	stored, err := config.LoadNotifications()
+	if err != nil && (keepsWebhook || !errors.Is(err, config.ErrWebhookUnreadable)) {
+		refuseNotifications(w, http.StatusInternalServerError, err.Error())
+		return
 	}
 
 	wanted := config.Notifications{
@@ -113,7 +116,7 @@ func UpdateNotificationsHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if wanted.SlackWebhookURL == httpx.RedactedPassword {
+	if keepsWebhook {
 		wanted.SlackWebhookURL = stored.SlackWebhookURL
 	} else if problem := webhookProblem(wanted.SlackWebhookURL); problem != "" {
 		refuseNotifications(w, http.StatusBadRequest, problem)

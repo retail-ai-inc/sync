@@ -156,13 +156,15 @@ func TestTheDailySummaryIsScheduledForJSTMidnight(t *testing.T) {
 
 func TestTheNextDailyReportIsTheNextTimeTheClockReadsIt(t *testing.T) {
 	jst := time.FixedZone("JST", 9*60*60)
-	for name, tc := range map[string]struct{ now, want time.Time }{
-		"later today": {time.Date(2026, 12, 24, 9, 29, 59, 0, jst), time.Date(2026, 12, 24, 9, 30, 0, 0, jst)},
-		"right now":   {time.Date(2026, 12, 24, 9, 30, 0, 0, jst), time.Date(2026, 12, 25, 9, 30, 0, 0, jst)},
-		"next year":   {time.Date(2026, 12, 31, 23, 0, 0, 0, jst), time.Date(2027, 1, 1, 9, 30, 0, 0, jst)},
+	for name, tc := range map[string]struct{ now, last, want time.Time }{
+		"later today": {time.Date(2026, 12, 24, 9, 29, 59, 0, jst), time.Time{}, time.Date(2026, 12, 24, 9, 30, 0, 0, jst)},
+		"right now":   {time.Date(2026, 12, 24, 9, 30, 0, 0, jst), time.Time{}, time.Date(2026, 12, 25, 9, 30, 0, 0, jst)},
+		"next year":   {time.Date(2026, 12, 31, 23, 0, 0, 0, jst), time.Time{}, time.Date(2027, 1, 1, 9, 30, 0, 0, jst)},
+		"the timer was early": {time.Date(2026, 12, 24, 9, 29, 59, 0, jst),
+			time.Date(2026, 12, 24, 9, 30, 0, 0, jst), time.Date(2026, 12, 25, 9, 30, 0, 0, jst)},
 	} {
 		t.Run(name, func(t *testing.T) {
-			if got := nextDailyReport(tc.now, 9, 30); !got.Equal(tc.want) {
+			if got := nextDailyReport(tc.now, tc.last, 9, 30); !got.Equal(tc.want) {
 				t.Errorf("after %s comes %s, want %s", tc.now, got, tc.want)
 			}
 		})

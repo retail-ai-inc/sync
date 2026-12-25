@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -51,7 +52,12 @@ func ParseDailyReportTime(value string) (hour, minute int, err error) {
 	return at.Hour(), at.Minute(), nil
 }
 
-// LoadNotifications reads them from the control database.
+// ErrWebhookUnreadable is a stored webhook that the key does not open.
+var ErrWebhookUnreadable = errors.New("the stored Slack webhook cannot be read")
+
+// LoadNotifications reads them from the control database. With
+// ErrWebhookUnreadable it answers all but the webhook, so that a new one can be
+// set.
 func LoadNotifications() (Notifications, error) {
 	db, err := sqlite.OpenSQLiteDB()
 	if err != nil {
@@ -72,12 +78,13 @@ func LoadNotifications() (Notifications, error) {
 	if err != nil {
 		return Notifications{}, fmt.Errorf("read the notification settings: %w", err)
 	}
-	if n.SlackWebhookURL, err = secret.Default.Open(webhook); err != nil {
-		return Notifications{}, fmt.Errorf("read the Slack webhook: %w", err)
-	}
 	n.RowCountMonitoring = enabled != 0
 	n.DailyReport = reports != 0
 	n.BackupReport = backups != 0
+	if n.SlackWebhookURL, err = secret.Default.Open(webhook); err != nil {
+		n.SlackWebhookURL = ""
+		return n, fmt.Errorf("%w: %w", ErrWebhookUnreadable, err)
+	}
 	return n, nil
 }
 
@@ -151,6 +158,25 @@ func FinishBackupReport(at, until time.Time) error {
 		backup_report_last = MAX(COALESCE(backup_report_last, ''), ?) WHERE id = 1`,
 		until.UTC().Format(storedTime), at.UTC().Format(storedTime)); err != nil {
 		return fmt.Errorf("mark the backup report as sent: %w", err)
+	}
+	return nil
+}
+
+// SkipBackupReport records that the report of that time had nothing in it. Only
+// the holder of the claim that ends at until can say so: another process may have
+// claimed the report since, and found something to send.
+func SkipBackupReport(at, until time.Time) error {
+	db, err := sqlite.OpenSQLiteDB()
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+
+	if _, err := db.Exec(`UPDATE config_global SET backup_report_claimed_until = NULL,
+		backup_report_last = MAX(COALESCE(backup_report_last, ''), ?)
+		WHERE id = 1 AND backup_report_claimed_until = ?`,
+		at.UTC().Format(storedTime), until.UTC().Format(storedTime)); err != nil {
+		return fmt.Errorf("mark the backup report as empty: %w", err)
 	}
 	return nil
 }

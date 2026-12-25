@@ -101,7 +101,9 @@ func sendReportWhenDue(ctx context.Context, now time.Time, log *logrus.Logger) {
 		alert = slack.SlackAlertWarning
 	}
 	if message == "" {
-		finishReport(at, until, log)
+		if err := config.SkipBackupReport(at, until); err != nil {
+			log.Warnf("[Backup] The empty backup report is looked at again: %v", err)
+		}
 		return
 	}
 	// Nothing is posted after the claim has ended, when it may be another's.
@@ -118,14 +120,10 @@ func sendReportWhenDue(ctx context.Context, now time.Time, log *logrus.Logger) {
 		}
 		return
 	}
-	finishReport(at, until, log)
-	log.Info("[Backup] Backup report sent to Slack")
-}
-
-func finishReport(at, until time.Time, log *logrus.Logger) {
 	if err := config.FinishBackupReport(at, until); err != nil {
 		log.Errorf("[Backup] The backup report may be sent again: %v", err)
 	}
+	log.Info("[Backup] Backup report sent to Slack")
 }
 
 // lastReportTime is the latest moment, up to now, that the clock in Japan read
@@ -164,10 +162,6 @@ func backupReport(at time.Time) (title, text string, alert slack.SlackAlertType,
 	if err != nil {
 		return "", "", "", err
 	}
-	if len(jobs) == 0 && len(runs) == 0 {
-		return "", "", "", nil
-	}
-
 	names := map[int]string{}
 	var missed []reportLine
 	due := 0
@@ -177,7 +171,11 @@ func backupReport(at time.Time) (title, text string, alert slack.SlackAlertType,
 		jobConfig, err := job.Config()
 		names[job.ID()] = job.DisplayName(jobConfig)
 		if job.Enable() == 1 && (err != nil || jobConfig.Schedule != "") && !usable(jobConfig.Schedule, at) {
-			missed = append(missed, reportLine{icon: "❌", name: names[job.ID()], text: "cannot run, its schedule cannot be read"})
+			what := "schedule"
+			if err != nil {
+				what = "configuration"
+			}
+			missed = append(missed, reportLine{icon: "❌", name: names[job.ID()], text: "cannot run, its " + what + " cannot be read"})
 			due++
 			continue
 		}
@@ -238,6 +236,9 @@ func backupReport(at time.Time) (title, text string, alert slack.SlackAlertType,
 	title += " Backup report · " + at.In(japan).Format("Jan 2")
 
 	due += len(failed) + len(unfinished) + len(running) + total
+	if due == 0 && len(jobs) == 0 {
+		return "", "", "", nil
+	}
 	if due == 0 {
 		return title, "No backup was due.", alert, nil
 	}

@@ -28,6 +28,7 @@ func StartRowCountMonitoring(ctx context.Context, cfg *config.Config, log *logru
 	}
 
 	watch(func() {
+		var last time.Time
 		for {
 			select {
 			case <-ctx.Done():
@@ -40,7 +41,7 @@ func StartRowCountMonitoring(ctx context.Context, cfg *config.Config, log *logru
 				}
 
 				now := time.Now().In(jst)
-				nextRunTime := nextDailyReport(now, hour, minute)
+				nextRunTime := nextDailyReport(now, last, hour, minute)
 				durationUntilRun := nextRunTime.Sub(now)
 				log.Infof("[Monitor] Daily summary scheduled to run at: %s (in %v)",
 					nextRunTime.Format("2006-01-02 15:04:05 JST"), durationUntilRun)
@@ -51,6 +52,7 @@ func StartRowCountMonitoring(ctx context.Context, cfg *config.Config, log *logru
 				case <-time.After(durationUntilRun):
 					// Run daily summary for dateRange tables
 					logYesterdayDataVolume(ctx, nextRunTime, tasks(), log)
+					last = nextRunTime
 				}
 			}
 		}
@@ -99,9 +101,13 @@ func countAndLogTables(ctx context.Context, sc config.SyncConfig, log *logrus.Lo
 	}
 }
 
-// nextDailyReport is the first time after now that the clock reads hour:minute
-// where now is.
-func nextDailyReport(now time.Time, hour, minute int) time.Time {
+// nextDailyReport is the first time after now, and after the last report, that
+// the clock reads hour:minute where now is. The timer can fire a moment before
+// the clock gets there, and the same report would come next again.
+func nextDailyReport(now, last time.Time, hour, minute int) time.Time {
+	if last.After(now) {
+		now = last.In(now.Location())
+	}
 	next := time.Date(now.Year(), now.Month(), now.Day(), hour, minute, 0, 0, now.Location())
 	if !next.After(now) {
 		next = next.AddDate(0, 0, 1)

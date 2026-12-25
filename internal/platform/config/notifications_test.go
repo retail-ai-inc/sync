@@ -134,7 +134,8 @@ func TestABackupReportIsClaimedByOne(t *testing.T) {
 	if !mine {
 		t.Fatal("a claim that was given up still holds")
 	}
-	if _, mine := claimed(t, at, time.Minute); !mine {
+	until, mine = claimed(t, at, time.Minute)
+	if !mine {
 		t.Fatal("a claim that ran out still holds")
 	}
 	if err := ReleaseBackupReport(old); err != nil {
@@ -201,6 +202,39 @@ func TestALateFinishIsRecorded(t *testing.T) {
 	}
 	if _, mine := claimed(t, at, time.Minute); mine {
 		t.Error("a report that was delivered late is claimed again")
+	}
+}
+
+// A process that found nothing to send, and whose claim then ran out, does not
+// speak for the one that holds the report now.
+func TestOnlyTheHolderSkipsAReport(t *testing.T) {
+	t.Setenv("SYNC_DB_PATH", filepath.Join(t.TempDir(), "sync.db"))
+	at := time.Now().Truncate(time.Second)
+	old, _ := claimed(t, at, 0)
+	next, _ := claimed(t, at, time.Minute)
+	if err := SkipBackupReport(at, old); err != nil {
+		t.Fatal(err)
+	}
+	if _, mine := claimed(t, at, time.Minute); mine {
+		t.Fatal("a late skip gave up the claim after it")
+	}
+	// The holder could not send it, and tries again.
+	if err := ReleaseBackupReport(next); err != nil {
+		t.Fatal(err)
+	}
+	until, mine := claimed(t, at, time.Minute)
+	if !mine {
+		t.Fatal("a late skip took the report from the holder")
+	}
+
+	if err := SkipBackupReport(at, until); err != nil {
+		t.Fatal(err)
+	}
+	if _, mine := claimed(t, at, time.Minute); mine {
+		t.Error("a report that was skipped is claimed again")
+	}
+	if _, mine := claimed(t, at.Add(24*time.Hour), time.Minute); !mine {
+		t.Error("a skip did not end its own claim")
 	}
 }
 

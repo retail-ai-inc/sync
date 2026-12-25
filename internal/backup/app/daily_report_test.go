@@ -2,7 +2,6 @@ package app
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -115,7 +114,7 @@ func TestEachTimeOfAJobIsChecked(t *testing.T) {
 	if _, err := db.Exec(`UPDATE backup_tasks SET last_update_time = '2026-12-23 17:30:00'`); err != nil {
 		t.Fatal(err)
 	}
-	if got, alert := reportAt(t, "2026-12-24 07:00"); strings.Contains(got, "id not run") || alert != slack.SlackAlertGood {
+	if got, alert := reportAt(t, "2026-12-24 07:00"); strings.Contains(got, "did not run") || alert != slack.SlackAlertGood {
 		t.Errorf("a time from before the job was changed is reported:\n%s", got)
 	}
 }
@@ -200,7 +199,7 @@ func TestARunIsRecordedInTheHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(runs) != 1 || runs[0].BackupID != int(id) || runs[0].Status != domain.RunFailed ||
-		runs[0].Message == "" || runs[0].FinishedAt.IsZero() {
+		!summaries[runs[0].Message] || runs[0].FinishedAt.IsZero() {
 		t.Errorf("the history holds %+v", runs)
 	}
 }
@@ -233,7 +232,8 @@ func TestAJobThatCannotRunIsReported(t *testing.T) {
 	insertJob(t, db, 1, `{"name":"by hand"}`)
 	insertJob(t, db, 0, `{"name":"paused","schedule":"nonsense"}`)
 	got, alert := reportAt(t, "2026-12-24 07:00")
-	if strings.Count(got, "cannot run") != 2 || !strings.Contains(got, "❌ *never*: cannot run") || alert != slack.SlackAlertWarning {
+	if strings.Count(got, "cannot run") != 2 || !strings.Contains(got, "❌ *never*: cannot run, its schedule") ||
+		!strings.Contains(got, "❌ *Backup Task 1*: cannot run, its configuration") || alert != slack.SlackAlertWarning {
 		t.Errorf("the report is\n%s", got)
 	}
 }
@@ -261,6 +261,10 @@ func TestAFailureIsSummedUp(t *testing.T) {
 	} {
 		if got := failureSummary(message); got != want {
 			t.Errorf("failureSummary(%q) = %q, want %q", message, got, want)
+		}
+		// The history holds the summary, which the report sums up again.
+		if again := failureSummary(want); again != want {
+			t.Errorf("failureSummary(%q) = %q", want, again)
 		}
 	}
 }
@@ -308,9 +312,9 @@ func TestWhatRanBeforeTheHistoryIsNotMissed(t *testing.T) {
 	}
 }
 
-// reportsDue turns the report on and answers how to look whether it is time, at
-// a time on a day to come.
-func reportsDue(t *testing.T) (look func(clock string)) {
+// reportsDue turns the report on. It answers a day to come, and how to look
+// whether it is time at a time on that day.
+func reportsDue(t *testing.T) (day string, look func(clock string)) {
 	t.Helper()
 	log := logrus.New()
 	log.SetOutput(io.Discard)
@@ -319,8 +323,8 @@ func reportsDue(t *testing.T) (look func(clock string)) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	day := time.Now().In(japan).AddDate(0, 0, 2).Format("2006-01-02 ")
-	return func(clock string) { sendReportWhenDue(context.Background(), tokyo(day+clock), log) }
+	day = time.Now().In(japan).AddDate(0, 0, 2).Format("2006-01-02 ")
+	return day, func(clock string) { sendReportWhenDue(context.Background(), tokyo(day+clock), log) }
 }
 
 func TestAReportOutlivesTheProcessThatClaimedIt(t *testing.T) {
@@ -328,10 +332,10 @@ func TestAReportOutlivesTheProcessThatClaimedIt(t *testing.T) {
 	insertJob(t, db, 1, `{"name":"orders","schedule":"0 1 * * *"}`)
 	posted := 0
 	slacktest.Serve(t, func(http.ResponseWriter, *http.Request) { posted++ })
-	look := reportsDue(t)
+	day, look := reportsDue(t)
 
 	// A process claims the report and goes away.
-	due := tokyo(time.Now().In(japan).AddDate(0, 0, 2).Format("2006-01-02 ") + "07:00")
+	due := tokyo(day + "07:00")
 	if _, mine, err := config.ClaimBackupReport(due, reportLease); err != nil || !mine {
 		t.Fatalf("the report is not claimed: %v, %v", mine, err)
 	}
@@ -353,13 +357,14 @@ func TestAReportOutlivesTheProcessThatClaimedIt(t *testing.T) {
 }
 
 // The claim of a process runs out while it posts, the report is moved, and
-// another process claims it. The first one finishing must not free that claim,
-// whether it had something to post or not.
+// another process claims it. The first one finishing must not free that claim.
 func TestALateFinishLeavesTheClaimOfAnother(t *testing.T) {
-	day := time.Now().In(japan).AddDate(0, 0, 2).Format("2006-01-02 ")
-	moved := tokyo(day + "07:05")
-	takeOver := func(t *testing.T, db *sql.DB) {
-		t.Helper()
+	db := useTempJobDB(t)
+	insertJob(t, db, 1, `{"name":"orders","schedule":"0 1 * * *"}`)
+	day, look := reportsDue(t)
+	moved, posted := tokyo(day+"07:05"), 0
+	slacktest.Serve(t, func(http.ResponseWriter, *http.Request) {
+		posted++
 		// Claims are told apart by the second they end in. A real one lasts for
 		// minutes before another can follow.
 		time.Sleep(1100 * time.Millisecond)
@@ -369,41 +374,38 @@ func TestALateFinishLeavesTheClaimOfAnother(t *testing.T) {
 		if _, mine, err := config.ClaimBackupReport(moved, reportLease); err != nil || !mine {
 			t.Errorf("the moved report is not claimed: %v, %v", mine, err)
 		}
+	})
+	look("07:01")
+	if posted != 1 {
+		t.Fatalf("posted %d reports, want one", posted)
 	}
-	stillHeld := func(t *testing.T) {
-		t.Helper()
-		if _, mine, err := config.ClaimBackupReport(moved, reportLease); err != nil || mine {
-			t.Errorf("the claim of another was given up: %v, %v", mine, err)
-		}
+	if _, mine, err := config.ClaimBackupReport(moved, reportLease); err != nil || mine {
+		t.Errorf("the claim of another was given up: %v, %v", mine, err)
 	}
+}
 
-	t.Run("posted", func(t *testing.T) {
-		db := useTempJobDB(t)
-		insertJob(t, db, 1, `{"name":"orders","schedule":"0 1 * * *"}`)
-		posted := 0
-		slacktest.Serve(t, func(http.ResponseWriter, *http.Request) {
-			posted++
-			takeOver(t, db)
-		})
-		reportsDue(t)("07:01")
-		if posted != 1 {
-			t.Fatalf("posted %d reports, want one", posted)
-		}
-		stillHeld(t)
-	})
-	t.Run("nothing to post", func(t *testing.T) {
-		db := useTempJobDB(t)
-		at := tokyo(day + "07:00")
-		until, mine, err := config.ClaimBackupReport(at, reportLease)
-		if err != nil || !mine {
-			t.Fatalf("the report is not claimed: %v, %v", mine, err)
-		}
-		takeOver(t, db)
-		log := logrus.New()
-		log.SetOutput(io.Discard)
-		finishReport(at, until, log)
-		stillHeld(t)
-	})
+func TestAReportWithNothingInItIsDoneWith(t *testing.T) {
+	db := useTempJobDB(t)
+	posted := 0
+	slacktest.Serve(t, func(http.ResponseWriter, *http.Request) { posted++ })
+	day, look := reportsDue(t)
+	// Of a job that was deleted, and over before the day began.
+	early := tokyo(day+"06:30").AddDate(0, 0, -1).UTC().Format("2006-01-02 15:04:05")
+	if _, err := db.Exec(`INSERT INTO backup_runs (backup_id, started_at, finished_at, status) VALUES (9, ?, ?, 'completed')`,
+		early, early); err != nil {
+		t.Fatal(err)
+	}
+	look("07:01")
+	if posted != 0 {
+		t.Errorf("posted %d reports with nothing in them", posted)
+	}
+	due := tokyo(day + "07:00")
+	if _, mine, err := config.ClaimBackupReport(due, reportLease); err != nil || mine {
+		t.Errorf("the report is still to be sent: %v, %v", mine, err)
+	}
+	if _, mine, err := config.ClaimBackupReport(due.AddDate(0, 0, 1), reportLease); err != nil || !mine {
+		t.Errorf("the claim is still held, so the next report is not to be had: %v, %v", mine, err)
+	}
 }
 
 func TestOverlappingProcessesSendOneReport(t *testing.T) {
@@ -414,7 +416,7 @@ func TestOverlappingProcessesSendOneReport(t *testing.T) {
 		posted.Add(1)
 		time.Sleep(100 * time.Millisecond)
 	})
-	look := reportsDue(t)
+	_, look := reportsDue(t)
 
 	var workers sync.WaitGroup
 	for range 6 {

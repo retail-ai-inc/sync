@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"encoding/base64"
 	"io"
 	"net/http"
 	"strings"
@@ -8,7 +9,9 @@ import (
 
 	"github.com/retail-ai-inc/sync/internal/platform/config"
 	"github.com/retail-ai-inc/sync/internal/platform/httpx"
+	"github.com/retail-ai-inc/sync/internal/platform/secret"
 	"github.com/retail-ai-inc/sync/internal/platform/slack/slacktest"
+	"github.com/retail-ai-inc/sync/internal/platform/sqlite"
 )
 
 const notificationsPath = "/settings/notifications"
@@ -38,6 +41,43 @@ func TestTheWebhookIsNeverAnswered(t *testing.T) {
 		if got, err := config.LoadNotifications(); err != nil || got.SlackWebhookURL != step.want {
 			t.Errorf("after sending %q the webhook is %q, %v", step.sent, got.SlackWebhookURL, err)
 		}
+	}
+}
+
+// The page has to open, and to take a new webhook, when the key was lost.
+func TestAWebhookThatCannotBeReadIsReplaced(t *testing.T) {
+	admin, _ := withUsers(t)
+	db, err := sqlite.OpenSQLiteDB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	t.Setenv("SYNC_CONFIG_KEY", base64.StdEncoding.EncodeToString([]byte(strings.Repeat("k", 32))))
+	keeper, err := secret.KeeperFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealed, err := keeper.Seal(slacktest.Webhook)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`UPDATE config_global SET slackWebhookURL = ?, backup_report_enabled = 1`, sealed); err != nil {
+		t.Fatal(err)
+	}
+
+	if rec := call(t, http.MethodGet, notificationsPath, "", admin); rec.Code != http.StatusOK ||
+		!strings.Contains(rec.Body.String(), httpx.RedactedPassword) {
+		t.Errorf("GET = %d: %s", rec.Code, rec.Body)
+	}
+	if rec := call(t, http.MethodPut, notificationsPath, `{"slackWebhookUrl":"`+httpx.RedactedPassword+`"}`, admin); rec.Code != http.StatusInternalServerError {
+		t.Errorf("keeping it, PUT = %d: %s", rec.Code, rec.Body)
+	}
+	const replacement = "https://hooks.slack.com/services/T0/B0/new"
+	if rec := call(t, http.MethodPut, notificationsPath, `{"slackWebhookUrl":"`+replacement+`"}`, admin); rec.Code != http.StatusOK {
+		t.Errorf("replacing it, PUT = %d: %s", rec.Code, rec.Body)
+	}
+	if got, err := config.LoadNotifications(); err != nil || got.SlackWebhookURL != replacement || !got.BackupReport {
+		t.Errorf("the settings are %+v, %v", got, err)
 	}
 }
 

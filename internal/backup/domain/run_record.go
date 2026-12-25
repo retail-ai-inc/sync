@@ -16,7 +16,7 @@ type RunRecord struct {
 	// process went away during it.
 	FinishedAt time.Time
 	Status     string
-	// Message is why a run failed.
+	// Message sums up why a run failed. The whole error can hold a secret.
 	Message string
 	Files   int
 	Bytes   int64

@@ -191,6 +191,9 @@ func (s *SlackNotifier) SendNotification(ctx context.Context, message string, op
 		return fmt.Errorf("build the Slack request: %s", failure(err))
 	}
 	req.Header.Set("Content-Type", "application/json")
+	// net/http itself logs what arrives on a connection it keeps open, and that
+	// may quote the address too.
+	req.Close = true
 
 	resp, err := client.Do(req)
 	if err != nil {
@@ -314,7 +317,7 @@ func failure(err error) string {
 	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &network) && network.Timeout():
 		return "there was no answer in time"
 	case errors.As(err, &lookup):
-		return "the host was not found"
+		return "the host could not be looked up"
 	case errors.As(err, &certificate):
 		return "the certificate was not accepted"
 	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):

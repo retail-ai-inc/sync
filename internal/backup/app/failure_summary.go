@@ -59,6 +59,9 @@ var failureCauses = []phrase{
 // failureSummary names the first step that failed, and its cause when that is a
 // known one.
 func failureSummary(message string) string {
+	if summaries[message] {
+		return message
+	}
 	step, rest, found := first(message, failedSteps)
 	if found {
 		// A job with several tables can have failed in several ways. A cause from
@@ -80,6 +83,20 @@ func failureSummary(message string) string {
 	}
 	return "see the log"
 }
+
+// summaries are all the answers of failureSummary. The history holds them, and the
+// report sums up what it finds there again, so that nothing else can get out.
+var summaries = func() map[string]bool {
+	all := map[string]bool{"see the log": true}
+	for _, cause := range failureCauses {
+		all[cause.says] = true
+		for _, step := range failedSteps {
+			all[step.says+": "+cause.says] = true
+			all[step.says+", see the log"] = true
+		}
+	}
+	return all
+}()
 
 // first finds the phrase that comes first in a text, and answers what it says
 // and the text from there on.
