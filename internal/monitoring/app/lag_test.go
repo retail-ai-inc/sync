@@ -436,3 +436,112 @@ func TestATaskThatRecoversIsNotReportedAsFalling(t *testing.T) {
 		t.Errorf("stops from before the window were counted: %q", n.messages)
 	}
 }
+
+// silentFor records a task that is running, is not behind, and last heard from
+// its source this many seconds ago.
+func silentFor(t *testing.T, task string, seconds float64) metrics.Labels {
+	t.Helper()
+
+	labels := lagFor(t, task, 0)
+	metrics.SetLastEventAge(labels, seconds)
+	return labels
+}
+
+// TestASourceNothingIsHeardFromIsReported is a source that cannot be reached:
+// the reader goes on trying, so the task runs, and nothing waits, so the lag is
+// zero.
+func TestASourceNothingIsHeardFromIsReported(t *testing.T) {
+	silentFor(t, "silent", defaultLagAlertSeconds+30)
+	n := &recordingNotifier{configured: true}
+
+	if late := checkLag(context.Background(), n, quiet(), map[string]time.Time{}, time.Now()); len(late) != 0 {
+		t.Fatalf("the lag alert reported %v, so this is not the case it misses", late)
+	}
+	checkSilent(context.Background(), n, quiet(), map[string]time.Time{}, time.Now())
+
+	if len(n.messages) != 1 {
+		t.Fatalf("said %q, want one message", n.messages)
+	}
+	for _, want := range []string{"Nothing heard from the source for 330s", "Task: silent",
+		"Source: tokyo:3306/shop", "Target: osaka:3306/shop"} {
+		if !strings.Contains(n.messages[0], want) {
+			t.Errorf("said %q, want it to say %q", n.messages[0], want)
+		}
+	}
+}
+
+// TestASourceNobodyWritesToIsNotReported: all that arrives from one is the claim
+// refreshed on it once a minute, however low the lag threshold is set.
+func TestASourceNobodyWritesToIsNotReported(t *testing.T) {
+	t.Setenv("SYNC_LAG_ALERT_SECONDS", "10")
+	silentFor(t, "silent-idle", 95)
+
+	if got := checkSilent(context.Background(), nil, quiet(), map[string]time.Time{}, time.Now()); len(got) != 0 {
+		t.Errorf("reported %v after a pause that is normal", got)
+	}
+}
+
+// TestTheLagThresholdIsAlsoTheSilenceReported: one setting says how long a task
+// may go without copying, whichever way it shows.
+func TestTheLagThresholdIsAlsoTheSilenceReported(t *testing.T) {
+	silentFor(t, "silent-setting", 500)
+
+	t.Setenv("SYNC_LAG_ALERT_SECONDS", "600")
+	if got := checkSilent(context.Background(), nil, quiet(), map[string]time.Time{}, time.Now()); len(got) != 0 {
+		t.Errorf("reported %v within the threshold that is set", got)
+	}
+	t.Setenv("SYNC_LAG_ALERT_SECONDS", "400")
+	if got := checkSilent(context.Background(), nil, quiet(), map[string]time.Time{}, time.Now()); len(got) != 1 {
+		t.Errorf("reported %v past the threshold that is set, want the task", got)
+	}
+}
+
+// TestASilenceBehindABacklogIsLeftToTheLagAlert: a target that takes nothing
+// stops the reader as well, and one problem is one message, about the right end.
+func TestASilenceBehindABacklogIsLeftToTheLagAlert(t *testing.T) {
+	labels := silentFor(t, "silent-behind", defaultLagAlertSeconds+30)
+	metrics.SetLag(labels, defaultLagAlertSeconds+60)
+	seen := map[string]time.Time{}
+
+	if got := checkLag(context.Background(), nil, quiet(), seen, time.Now()); len(got) != 1 {
+		t.Fatalf("the lag alert reported %v, want the task", got)
+	}
+	if got := checkSilent(context.Background(), nil, quiet(), seen, time.Now()); len(got) != 0 {
+		t.Errorf("reported %v as well", got)
+	}
+}
+
+func TestTheSameSilenceIsNotReportedRepeatedly(t *testing.T) {
+	silentFor(t, "silent-repeat", defaultLagAlertSeconds+30)
+	seen, now := map[string]time.Time{}, time.Now()
+
+	for _, step := range []struct {
+		after time.Duration
+		want  int
+	}{{0, 1}, {time.Minute, 0}, {lagAlertCooldown + time.Minute, 1}} {
+		if got := checkSilent(context.Background(), nil, quiet(), seen, now.Add(step.after)); len(got) != step.want {
+			t.Errorf("after %s reported %v, want %d", step.after, got, step.want)
+		}
+	}
+}
+
+// TestASilentSourceIsLoggedWhenSlackIsNotThere: the log is what is left when
+// nothing is configured, and a message that fails does not end the check.
+func TestASilentSourceIsLoggedWhenSlackIsNotThere(t *testing.T) {
+	silentFor(t, "silent-logged", defaultLagAlertSeconds+30)
+
+	for name, n := range map[string]notifier{
+		"not configured": &recordingNotifier{},
+		"failing":        &recordingNotifier{configured: true, err: errors.New("unreachable")},
+	} {
+		var said strings.Builder
+		log := logrus.New()
+		log.SetOutput(&said)
+		if got := checkSilent(context.Background(), n, log, map[string]time.Time{}, time.Now()); len(got) != 1 {
+			t.Errorf("%s: reported %v, want the task", name, got)
+		}
+		if !strings.Contains(said.String(), "Nothing heard from the source") {
+			t.Errorf("%s: logged %q", name, said.String())
+		}
+	}
+}

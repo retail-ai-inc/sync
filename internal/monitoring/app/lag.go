@@ -28,6 +28,12 @@ const (
 	// lagAlertCooldown is how long the same task stays quiet after alerting, so
 	// a task that is far behind reports once rather than every minute.
 	lagAlertCooldown = 15 * time.Minute
+	// quietSource is how long nothing may arrive from a source with nothing
+	// wrong. Each task refreshes its claim on the source once a minute, and that
+	// is all there is to read from a MySQL server nobody writes to: the binlog
+	// library drops the heartbeats the server sends. A lag threshold set lower
+	// than this does not turn such a pause into a silence.
+	quietSource = 3 * time.Minute
 	// A task that ran and then stopped this many times within the window is
 	// reported, however long it ran each time.
 	fallsBeforeAlert = 3
@@ -81,6 +87,7 @@ func StartLagAlerting(ctx context.Context, cfg *config.Config, log *logrus.Logge
 				return
 			case <-ticker.C:
 				checkLag(ctx, n, log, lastAlert, time.Now())
+				checkSilent(ctx, n, log, lastAlert, time.Now())
 				checkDeadLetters(ctx, n, log, lastAlert, time.Now())
 				checkStopped(ctx, n, log, tasks(), lastAlert, downSince, time.Now())
 				checkFalling(ctx, n, log, tasks(), lastAlert, falls, time.Now())
@@ -313,6 +320,58 @@ func checkLag(ctx context.Context, n notifier, log *logrus.Logger, lastAlert map
 			Trigger:   "replication-lag",
 		}); err != nil {
 			log.Warnf("[Monitor] Could not send the replication lag alert: %v", err)
+		}
+	}
+	sort.Strings(alerted)
+	return alerted
+}
+
+// checkSilent reports the tasks that have heard nothing from their source for
+// longer than the lag threshold, and returns what it alerted on.
+//
+// No other check sees this. A reader that cannot reach its source goes on
+// trying, so the task counts as running; what it had read is applied, so its
+// lag is zero. A locked account or a cut network showed first in the next daily
+// summary, by when the source may have dropped the changes in between.
+//
+// A task that is also behind is left to checkLag: a reader held up by a target
+// that takes nothing hears nothing either, and the source is not what is wrong.
+func checkSilent(ctx context.Context, n notifier, log *logrus.Logger, lastAlert map[string]time.Time, now time.Time) []string {
+	threshold := lagThreshold()
+	behind := map[string]bool{}
+	for _, sample := range metrics.Default.Snapshot(metrics.LagSeconds) {
+		behind[sample.Labels.Key()] = sample.Value >= threshold
+	}
+
+	var alerted []string
+	for _, sample := range metrics.Default.Snapshot(metrics.LastEventAgeSeconds) {
+		if sample.Value < max(threshold, quietSource.Seconds()) || behind[sample.Labels.Key()] {
+			continue
+		}
+		key := "silent:" + sample.Labels.Key()
+		if at, seen := lastAlert[key]; seen && now.Sub(at) < lagAlertCooldown {
+			continue
+		}
+		lastAlert[key] = now
+		alerted = append(alerted, key)
+
+		source, target := endpointsOf(sample.Labels)
+		message := fmt.Sprintf(
+			"🚨 Nothing heard from the source for %.0fs\n\nTask: %s\nEngine: %s\nSource: %s\nTarget: %s\n\n"+
+				"Nothing is being copied, although the task counts as running and its lag reads zero. "+
+				"It keeps trying to connect. Check the network and the account it reads with, before "+
+				"the source drops the changes this task has not read.",
+			sample.Value, sample.Labels["task"], sample.Labels["engine"], source, target)
+
+		log.Error(message)
+		if n == nil || !n.IsConfigured() {
+			continue
+		}
+		if err := n.SendNotification(ctx, message, &slack.SlackNotificationOptions{
+			AlertType: slack.SlackAlertDanger,
+			Trigger:   "source-silent",
+		}); err != nil {
+			log.Warnf("[Monitor] Could not send the silent source alert: %v", err)
 		}
 	}
 	sort.Strings(alerted)
