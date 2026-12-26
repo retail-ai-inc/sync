@@ -6,13 +6,13 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/retail-ai-inc/sync/internal/platform/config"
+	"github.com/retail-ai-inc/sync/internal/platform/slack/slacktest"
 	"github.com/sirupsen/logrus"
 )
 
@@ -63,7 +63,7 @@ func webhook(t *testing.T) (url string, posted <-chan map[string]interface{}) {
 	t.Helper()
 
 	bodies := make(chan map[string]interface{}, 4)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	slacktest.Serve(t, func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
 		var payload map[string]interface{}
 		if err := json.Unmarshal(raw, &payload); err != nil {
@@ -74,9 +74,8 @@ func webhook(t *testing.T) (url string, posted <-chan map[string]interface{}) {
 		default:
 		}
 		w.WriteHeader(http.StatusOK)
-	}))
-	t.Cleanup(server.Close)
-	return server.URL, bodies
+	})
+	return slacktest.Webhook, bodies
 }
 
 func awaitPost(t *testing.T, posted <-chan map[string]interface{}) map[string]interface{} {
@@ -198,11 +197,10 @@ func TestTheDailyReportCanBeTurnedOff(t *testing.T) {
 func TestAWebhookThatRefusesIsReported(t *testing.T) {
 	logger, out := captureBackgroundLog()
 
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	slacktest.Serve(t, func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "no such hook", http.StatusNotFound)
-	}))
-	t.Cleanup(server.Close)
-	seedGlobalConfig(t, server.URL, "#dr")
+	})
+	seedGlobalConfig(t, slacktest.Webhook, "#dr")
 
 	SendDailyReport(context.Background(), reportedDay, []DailyCount{dailyCount("orders", 100, 90)}, logger)
 

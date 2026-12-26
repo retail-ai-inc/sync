@@ -57,6 +57,25 @@ func FinishRunRecord(id int64, run domain.RunRecord) error {
 	return nil
 }
 
+// RunsKnownSince is the time from which the history holds every run.
+func RunsKnownSince() (time.Time, error) {
+	db, err := sqlite.OpenSQLiteDB()
+	if err != nil {
+		return time.Time{}, faultAt(StageOpen, err)
+	}
+	defer db.Close()
+
+	var since string
+	if err := db.QueryRow(`SELECT COALESCE(backup_runs_since, '') FROM config_global WHERE id = 1`).Scan(&since); err != nil {
+		return time.Time{}, faultAt(StageQuery, err)
+	}
+	known, err := timex.ParseDatabaseTimestamp(since)
+	if err != nil {
+		return time.Time{}, faultAt(StageScan, fmt.Errorf("the start of the history: %w", err))
+	}
+	return known, nil
+}
+
 // RunsStartedSince reads the history from a time on, oldest first.
 func RunsStartedSince(since time.Time) ([]domain.RunRecord, error) {
 	db, err := sqlite.OpenSQLiteDB()

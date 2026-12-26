@@ -152,7 +152,7 @@ func execute(taskID string, id int) {
 		// see "failed" at a moment when nothing on disk says so yet — and if the
 		// process went down in that window, nothing ever would.
 		recordOutcome(id, domain.RunFailed, err.Error())
-		recordFinish(recordID, record, domain.RunFailed, err.Error(), executor)
+		recordFinish(recordID, record, domain.RunFailed, failureSummary(err.Error()), executor)
 		AdvanceRun(taskID, domain.RunFailed, "Backup execution failed", err)
 		reportOutcome(id, false, time.Now(), time.Since(started))
 		return

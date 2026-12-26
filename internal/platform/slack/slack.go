@@ -3,10 +3,12 @@ package slack
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"sort"
@@ -79,6 +81,30 @@ func (s *SlackNotifier) IsConfigured() bool {
 	return s.webhookURL != ""
 }
 
+// WebhookPrefix is where Slack takes the messages of a webhook.
+const WebhookPrefix = "https://hooks.slack.com/"
+
+// ErrNotSlack is a webhook that is not one of Slack's.
+var ErrNotSlack = errors.New("the webhook does not start with " + WebhookPrefix)
+
+// CheckWebhook refuses an address that is not Slack's. It is asked when a webhook
+// is saved and again whenever one is used, because one may have been stored
+// before there was a check. Any other address would have this server post to,
+// and answer from, hosts that only it can reach.
+func CheckWebhook(webhook string) error {
+	parsed, err := url.Parse(webhook)
+	if err != nil || !strings.HasPrefix(webhook, WebhookPrefix) ||
+		parsed.Host != "hooks.slack.com" || parsed.User != nil {
+		return ErrNotSlack
+	}
+	return nil
+}
+
+// client does not follow a redirect, which could lead away from Slack.
+var client = &http.Client{
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+}
+
 // slackText escapes the three characters Slack gives a meaning to.
 var slackText = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
 
@@ -94,6 +120,10 @@ func (s *SlackNotifier) SendNotification(ctx context.Context, message string, op
 		// that one is reported.
 		s.logger.Debugf("[Slack] Notification skipped - no webhook configured: %s", message)
 		return nil
+	}
+	if err := CheckWebhook(s.webhookURL); err != nil {
+		s.logger.Errorf("[Slack] Failed to send notification: %v", err)
+		return fmt.Errorf("send the Slack notification: %w", err)
 	}
 	if opts == nil {
 		opts = &SlackNotificationOptions{AlertType: SlackAlertGood}
@@ -158,22 +188,26 @@ func (s *SlackNotifier) SendNotification(ctx context.Context, message string, op
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.webhookURL, bytes.NewReader(body))
 	if err != nil {
-		return fmt.Errorf("build the Slack request: %w", withoutURL(err))
+		return fmt.Errorf("build the Slack request: %s", failure(err))
 	}
 	req.Header.Set("Content-Type", "application/json")
+	// net/http itself logs what arrives on a connection it keeps open, and that
+	// may quote the address too.
+	req.Close = true
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
-		err = withoutURL(err)
-		s.logger.Errorf("[Slack] Failed to send notification: %v", err)
-		return fmt.Errorf("send the Slack notification: %w", err)
+		why := failure(err)
+		s.logger.Errorf("[Slack] Failed to send notification: %s", why)
+		return fmt.Errorf("send the Slack notification: %s", why)
 	}
 	defer resp.Body.Close()
 
 	answer, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 	if resp.StatusCode != http.StatusOK {
-		s.logger.Errorf("[Slack] Failed to send notification: %s: %s", resp.Status, answer)
-		return fmt.Errorf("send the Slack notification: %s: %s", resp.Status, answer)
+		why := refusal(resp.StatusCode, answer)
+		s.logger.Errorf("[Slack] Failed to send notification: %s", why)
+		return fmt.Errorf("send the Slack notification: %s", why)
 	}
 
 	s.logger.Infof("[Slack] Notification sent successfully")
@@ -238,14 +272,60 @@ func (s *SlackNotifier) SendBackupStatus(ctx context.Context, backupType, tableN
 	})
 }
 
-// withoutURL drops the address from an error of net/http. The webhook is a
-// credential, and these errors end up in the log.
-func withoutURL(err error) error {
-	var failed *url.Error
-	if errors.As(err, &failed) {
-		return failed.Err
+// refusals are the answers Slack documents for a webhook.
+var refusals = map[string]bool{
+	"action_prohibited":                 true,
+	"channel_is_archived":               true,
+	"channel_not_found":                 true,
+	"invalid_payload":                   true,
+	"invalid_token":                     true,
+	"no_active_hooks":                   true,
+	"no_service":                        true,
+	"no_service_id":                     true,
+	"no_team":                           true,
+	"no_text":                           true,
+	"posting_to_general_channel_denied": true,
+	"team_disabled":                     true,
+	"too_many_attachments":              true,
+	"user_not_found":                    true,
+}
+
+// refusal says why a message was not taken. Only an answer known to be Slack's
+// is repeated: any other text, the reason beside the status included, may quote
+// the address, which is a credential.
+func refusal(status int, answer []byte) string {
+	why := strings.TrimSpace(fmt.Sprintf("%d %s", status, http.StatusText(status)))
+	if code := strings.TrimSpace(string(answer)); refusals[code] {
+		why += ": " + code
 	}
-	return err
+	return why
+}
+
+// failure says why a request got no answer. The text of the error is never
+// repeated: at any depth it may quote the address, or what the other side sent,
+// and the webhook is a credential.
+func failure(err error) string {
+	var (
+		network     net.Error
+		lookup      *net.DNSError
+		certificate *tls.CertificateVerificationError
+		connection  *net.OpError
+	)
+	switch {
+	case errors.Is(err, context.Canceled):
+		return "the request was cancelled"
+	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &network) && network.Timeout():
+		return "there was no answer in time"
+	case errors.As(err, &lookup):
+		return "the host could not be looked up"
+	case errors.As(err, &certificate):
+		return "the certificate was not accepted"
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+		return "the connection was closed without an answer"
+	case errors.As(err, &connection):
+		return "the connection failed"
+	}
+	return "the request failed or its answer could not be read"
 }
 
 // Bold marks a name in a message sent with the Bold option. Slack has no way to

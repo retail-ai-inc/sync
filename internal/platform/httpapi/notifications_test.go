@@ -1,21 +1,24 @@
 package httpapi
 
 import (
+	"encoding/base64"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/retail-ai-inc/sync/internal/platform/config"
 	"github.com/retail-ai-inc/sync/internal/platform/httpx"
+	"github.com/retail-ai-inc/sync/internal/platform/secret"
+	"github.com/retail-ai-inc/sync/internal/platform/slack/slacktest"
+	"github.com/retail-ai-inc/sync/internal/platform/sqlite"
 )
 
 const notificationsPath = "/settings/notifications"
 
 func TestTheWebhookIsNeverAnswered(t *testing.T) {
 	admin, guest := withUsers(t)
-	const webhook = "https://hooks.example.com/services/T0/B0/secret"
+	const webhook = "https://hooks.slack.com/services/T0/B0/secret"
 
 	saved := call(t, http.MethodPut, notificationsPath, `{"rowCountMonitoring":true,"dailyReportTime":"09:30",
 		"slackWebhookUrl":"`+webhook+`","slackChannel":"#sync"}`, admin)
@@ -41,12 +44,50 @@ func TestTheWebhookIsNeverAnswered(t *testing.T) {
 	}
 }
 
+// The page has to open, and to take a new webhook, when the key was lost.
+func TestAWebhookThatCannotBeReadIsReplaced(t *testing.T) {
+	admin, _ := withUsers(t)
+	db, err := sqlite.OpenSQLiteDB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	t.Setenv("SYNC_CONFIG_KEY", base64.StdEncoding.EncodeToString([]byte(strings.Repeat("k", 32))))
+	keeper, err := secret.KeeperFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealed, err := keeper.Seal(slacktest.Webhook)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`UPDATE config_global SET slackWebhookURL = ?, backup_report_enabled = 1`, sealed); err != nil {
+		t.Fatal(err)
+	}
+
+	if rec := call(t, http.MethodGet, notificationsPath, "", admin); rec.Code != http.StatusOK ||
+		!strings.Contains(rec.Body.String(), httpx.RedactedPassword) {
+		t.Errorf("GET = %d: %s", rec.Code, rec.Body)
+	}
+	if rec := call(t, http.MethodPut, notificationsPath, `{"slackWebhookUrl":"`+httpx.RedactedPassword+`"}`, admin); rec.Code != http.StatusInternalServerError {
+		t.Errorf("keeping it, PUT = %d: %s", rec.Code, rec.Body)
+	}
+	const replacement = "https://hooks.slack.com/services/T0/B0/new"
+	if rec := call(t, http.MethodPut, notificationsPath, `{"slackWebhookUrl":"`+replacement+`"}`, admin); rec.Code != http.StatusOK {
+		t.Errorf("replacing it, PUT = %d: %s", rec.Code, rec.Body)
+	}
+	if got, err := config.LoadNotifications(); err != nil || got.SlackWebhookURL != replacement || !got.BackupReport {
+		t.Errorf("the settings are %+v, %v", got, err)
+	}
+}
+
 func TestNotificationsThatCannotWorkAreRefused(t *testing.T) {
 	admin, _ := withUsers(t)
 	for name, body := range map[string]string{
 		"time":        `{"dailyReportTime":"25:00"}`,
 		"backup time": `{"backupReportTime":"7am"}`,
-		"plain http":  `{"slackWebhookUrl":"http://hooks.example.com/x"}`,
+		"plain http":  `{"slackWebhookUrl":"http://hooks.slack.com/x"}`,
+		"other host":  `{"slackWebhookUrl":"https://hooks.example.com/x"}`,
 		"not a URL":   `{"slackWebhookUrl":"-o/tmp/x"}`,
 		"channel":     `{"slackChannel":"#a\",\"x\":\"b"}`,
 		"not JSON":    `nope`,
@@ -101,16 +142,19 @@ func TestAnOlderConsoleLeavesTheBackupReportAlone(t *testing.T) {
 
 func TestATestMessageUsesTheStoredWebhookAndTheChannelSent(t *testing.T) {
 	admin, _ := withUsers(t)
-	status, posted := http.StatusOK, ""
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	status, posted, location := http.StatusOK, "", ""
+	answer := "channel_not_found"
+	slacktest.Serve(t, func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		posted = string(body)
+		if location != "" {
+			w.Header().Set("Location", location)
+		}
 		w.WriteHeader(status)
-		_, _ = w.Write([]byte("channel_not_found"))
-	}))
-	defer server.Close()
+		_, _ = w.Write([]byte(answer))
+	})
 	stored := config.Notifications{DailyReportTime: "00:05", BackupReportTime: "07:00",
-		SlackWebhookURL: server.URL + "/secret", SlackChannel: "#stored"}
+		SlackWebhookURL: slacktest.Webhook, SlackChannel: "#stored"}
 	if err := config.SaveNotifications(stored); err != nil {
 		t.Fatal(err)
 	}
@@ -121,8 +165,18 @@ func TestATestMessageUsesTheStoredWebhookAndTheChannelSent(t *testing.T) {
 	}
 	status = http.StatusNotFound
 	if rec := call(t, http.MethodPost, path, body, admin); rec.Code != http.StatusBadGateway ||
-		!strings.Contains(rec.Body.String(), "channel_not_found") || strings.Contains(rec.Body.String(), "secret") {
+		!strings.Contains(rec.Body.String(), "channel_not_found") {
 		t.Errorf("for a message Slack refused, POST = %d: %s", rec.Code, rec.Body)
+	}
+	answer = "cannot POST " + slacktest.Webhook
+	if rec := call(t, http.MethodPost, path, body, admin); rec.Code != http.StatusBadGateway ||
+		!strings.Contains(rec.Body.String(), "404 Not Found") || strings.Contains(rec.Body.String(), "SYNTHETIC") {
+		t.Errorf("for an answer that quotes the webhook, POST = %d: %s", rec.Code, rec.Body)
+	}
+	status, location = http.StatusFound, "https://hooks.slack.com:bad/services/T0/B0/SYNTHETIC"
+	if rec := call(t, http.MethodPost, path, body, admin); rec.Code != http.StatusBadGateway ||
+		!strings.Contains(rec.Body.String(), "could not be read") || strings.Contains(rec.Body.String(), "SYNTHETIC") {
+		t.Errorf("for a redirect that cannot be read, POST = %d: %s", rec.Code, rec.Body)
 	}
 	if got, err := config.LoadNotifications(); err != nil || got != stored {
 		t.Errorf("the test changed the settings to %+v, %v", got, err)
@@ -146,5 +200,32 @@ func TestATestMessageThatCannotBeSentIsRefused(t *testing.T) {
 				t.Errorf("POST = %d: %s", rec.Code, rec.Body)
 			}
 		})
+	}
+}
+
+// One stored before only Slack's were accepted is not used either, and neither
+// is where Slack's address redirects to.
+func TestATestMessageStaysWithSlack(t *testing.T) {
+	admin, _ := withUsers(t)
+	asked := 0
+	slacktest.Serve(t, func(w http.ResponseWriter, r *http.Request) {
+		asked++
+		http.Redirect(w, r, "https://hooks.slack.com/elsewhere", http.StatusTemporaryRedirect)
+	})
+	for _, tc := range []struct {
+		stored        string
+		status, asked int
+	}{
+		{"https://internal.example.com/x", http.StatusBadRequest, 0},
+		{slacktest.Webhook, http.StatusBadGateway, 1},
+	} {
+		if err := config.SaveNotifications(config.Notifications{DailyReportTime: "00:05", BackupReportTime: "07:00",
+			SlackWebhookURL: tc.stored}); err != nil {
+			t.Fatal(err)
+		}
+		rec := call(t, http.MethodPost, notificationsPath+"/test", `{"slackWebhookUrl":"`+httpx.RedactedPassword+`"}`, admin)
+		if rec.Code != tc.status || asked != tc.asked {
+			t.Errorf("with %s stored, POST = %d after %d requests: %s", tc.stored, rec.Code, asked, rec.Body)
+		}
 	}
 }

@@ -4,6 +4,8 @@ import (
 	"encoding/base64"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -103,28 +105,174 @@ func TestParseDailyReportTime(t *testing.T) {
 	}
 }
 
-func TestABackupReportIsClaimedOnce(t *testing.T) {
-	t.Setenv("SYNC_DB_PATH", filepath.Join(t.TempDir(), "sync.db"))
-	claim := func(at time.Time) bool {
-		t.Helper()
-		mine, err := ClaimBackupReport(at)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return mine
+func claimed(t *testing.T, at time.Time, lease time.Duration) (until time.Time, mine bool) {
+	t.Helper()
+	until, mine, err := ClaimBackupReport(at, lease)
+	if err != nil {
+		t.Fatal(err)
 	}
+	return until, mine
+}
+
+func TestABackupReportIsClaimedByOne(t *testing.T) {
+	t.Setenv("SYNC_DB_PATH", filepath.Join(t.TempDir(), "sync.db"))
 	at := time.Now().Truncate(time.Second)
-	if !claim(at) || claim(at) || claim(at.Add(-time.Hour)) || !claim(at.Add(24*time.Hour)) {
-		t.Error("a report is not claimed exactly once")
+	until, first := claimed(t, at, time.Minute)
+	if _, second := claimed(t, at, time.Minute); !first || second {
+		t.Fatalf("claimed by the first %v, by the second %v", first, second)
+	}
+	if left := time.Until(until); left <= 0 || left > time.Minute {
+		t.Errorf("a claim for a minute ends in %s", left)
 	}
 
-	// Saving the settings leaves out a report whose time has already passed.
+	// One that was given up, or that ran out, is free. The release of a claim
+	// that ran out leaves the next one alone.
+	if err := ReleaseBackupReport(until); err != nil {
+		t.Fatal(err)
+	}
+	old, mine := claimed(t, at, 0)
+	if !mine {
+		t.Fatal("a claim that was given up still holds")
+	}
+	until, mine = claimed(t, at, time.Minute)
+	if !mine {
+		t.Fatal("a claim that ran out still holds")
+	}
+	if err := ReleaseBackupReport(old); err != nil {
+		t.Fatal(err)
+	}
+	if _, mine := claimed(t, at, time.Minute); mine {
+		t.Error("an old claim gave up the one after it")
+	}
+
+	// A delivery is final, and the next day has a report of its own.
+	if err := FinishBackupReport(at, until); err != nil {
+		t.Fatal(err)
+	}
+	if _, mine := claimed(t, at, time.Minute); mine {
+		t.Error("a report that was delivered is claimed again")
+	}
+	if _, mine := claimed(t, at.Add(24*time.Hour), time.Minute); !mine {
+		t.Error("the report of the next day is not to be had")
+	}
+}
+
+// The time of the report may be moved while one is being sent, so the claim after
+// it can be for another report.
+func TestALateFinishLeavesTheNextClaimAlone(t *testing.T) {
 	t.Setenv("SYNC_DB_PATH", filepath.Join(t.TempDir(), "sync.db"))
+	at := time.Now().Truncate(time.Second)
+	moved := at.Add(5 * time.Minute)
+	old, first := claimed(t, at, 0)
+	until, second := claimed(t, moved, time.Minute)
+	if !first || !second {
+		t.Fatalf("claimed by the first %v, by the second %v", first, second)
+	}
+
+	if err := FinishBackupReport(at, old); err != nil {
+		t.Fatal(err)
+	}
+	if _, third := claimed(t, moved, time.Minute); third {
+		t.Fatal("a late finish gave up the claim after it")
+	}
+
+	// Its own finish does end it, and the delivery of the first is on record.
+	if err := FinishBackupReport(moved, until); err != nil {
+		t.Fatal(err)
+	}
+	if _, mine := claimed(t, moved, time.Minute); mine {
+		t.Error("a report that was delivered is claimed again")
+	}
+	if _, mine := claimed(t, moved.Add(24*time.Hour), time.Minute); !mine {
+		t.Error("a finish did not end its own claim")
+	}
+}
+
+// A late finish still counts as a delivery.
+func TestALateFinishIsRecorded(t *testing.T) {
+	t.Setenv("SYNC_DB_PATH", filepath.Join(t.TempDir(), "sync.db"))
+	at := time.Now().Truncate(time.Second)
+	old, _ := claimed(t, at, 0)
+	next, _ := claimed(t, at, time.Minute)
+	if err := FinishBackupReport(at, old); err != nil {
+		t.Fatal(err)
+	}
+	if err := ReleaseBackupReport(next); err != nil {
+		t.Fatal(err)
+	}
+	if _, mine := claimed(t, at, time.Minute); mine {
+		t.Error("a report that was delivered late is claimed again")
+	}
+}
+
+// A process that found nothing to send, and whose claim then ran out, does not
+// speak for the one that holds the report now.
+func TestOnlyTheHolderSkipsAReport(t *testing.T) {
+	t.Setenv("SYNC_DB_PATH", filepath.Join(t.TempDir(), "sync.db"))
+	at := time.Now().Truncate(time.Second)
+	old, _ := claimed(t, at, 0)
+	next, _ := claimed(t, at, time.Minute)
+	if err := SkipBackupReport(at, old); err != nil {
+		t.Fatal(err)
+	}
+	if _, mine := claimed(t, at, time.Minute); mine {
+		t.Fatal("a late skip gave up the claim after it")
+	}
+	// The holder could not send it, and tries again.
+	if err := ReleaseBackupReport(next); err != nil {
+		t.Fatal(err)
+	}
+	until, mine := claimed(t, at, time.Minute)
+	if !mine {
+		t.Fatal("a late skip took the report from the holder")
+	}
+
+	if err := SkipBackupReport(at, until); err != nil {
+		t.Fatal(err)
+	}
+	if _, mine := claimed(t, at, time.Minute); mine {
+		t.Error("a report that was skipped is claimed again")
+	}
+	if _, mine := claimed(t, at.Add(24*time.Hour), time.Minute); !mine {
+		t.Error("a skip did not end its own claim")
+	}
+}
+
+func TestOneOfManyClaimsTheBackupReport(t *testing.T) {
+	t.Setenv("SYNC_DB_PATH", filepath.Join(t.TempDir(), "sync.db"))
+	at := time.Now()
+	var (
+		workers sync.WaitGroup
+		won     atomic.Int32
+	)
+	for range 8 {
+		workers.Go(func() {
+			_, mine, err := ClaimBackupReport(at, time.Minute)
+			if err != nil {
+				t.Error(err)
+			}
+			if mine {
+				won.Add(1)
+			}
+		})
+	}
+	workers.Wait()
+	if won.Load() != 1 {
+		t.Errorf("%d workers claimed the report", won.Load())
+	}
+}
+
+func TestSavingLeavesOutTheReportsUntilNow(t *testing.T) {
+	t.Setenv("SYNC_DB_PATH", filepath.Join(t.TempDir(), "sync.db"))
+	at := time.Now().Truncate(time.Second)
 	if err := SaveNotifications(Notifications{BackupReport: true}); err != nil {
 		t.Fatal(err)
 	}
-	if claim(at.Add(-time.Minute)) || !claim(at.Add(time.Minute)) {
-		t.Error("saving did not mark the reports until now, and only those")
+	if _, mine := claimed(t, at.Add(-time.Minute), time.Minute); mine {
+		t.Error("a report from before the change is to be sent")
+	}
+	if _, mine := claimed(t, at.Add(time.Minute), time.Minute); !mine {
+		t.Error("a report from after the change is not to be sent")
 	}
 }
 
@@ -150,7 +298,7 @@ func TestSavingAnotherSettingKeepsAReportThatIsDue(t *testing.T) {
 	due := time.Now().Add(-time.Minute)
 	settings.SlackChannel = "#ops"
 	save()
-	if mine, err := ClaimBackupReport(due); err != nil || !mine {
-		t.Errorf("a new channel dropped the report that was due: %v, %v", mine, err)
+	if _, mine := claimed(t, due, time.Minute); !mine {
+		t.Error("a new channel dropped the report that was due")
 	}
 }

@@ -3,7 +3,6 @@ package app
 import (
 	"context"
 	"fmt"
-	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -27,6 +26,10 @@ const (
 	// reportLateness is how long after its time a report is still sent, which
 	// covers a restart around that time.
 	reportLateness = time.Hour
+	// reportLease is how long a process has a report to itself. It covers reading
+	// the history and posting, and what is left of reportLateness covers the wait
+	// for the lease of a process that went away.
+	reportLease = 2 * time.Minute
 	// startGrace is how long after its time a run may start. The scheduler looks
 	// every scheduleEvery.
 	startGrace = 2 * scheduleEvery
@@ -83,7 +86,8 @@ func sendReportWhenDue(ctx context.Context, now time.Time, log *logrus.Logger) {
 	if !notifier.IsConfigured() || ctx.Err() != nil {
 		return
 	}
-	if mine, err := config.ClaimBackupReport(at); err != nil || !mine {
+	until, mine, err := config.ClaimBackupReport(at, reportLease)
+	if err != nil || !mine {
 		if err != nil {
 			log.Warnf("[Backup] Did not send the backup report: %v", err)
 		}
@@ -92,13 +96,18 @@ func sendReportWhenDue(ctx context.Context, now time.Time, log *logrus.Logger) {
 
 	title, message, alert, err := backupReport(at)
 	if err != nil {
-		title, message = "⚠️ Backup report", fmt.Sprintf("The backup history could not be read: %v", err)
+		log.Errorf("[Backup] Could not read the backup history for the report: %v", err)
+		title, message = "⚠️ Backup report", "The backup history could not be read, see the log"
 		alert = slack.SlackAlertWarning
 	}
 	if message == "" {
+		if err := config.SkipBackupReport(at, until); err != nil {
+			log.Warnf("[Backup] The empty backup report is looked at again: %v", err)
+		}
 		return
 	}
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	// Nothing is posted after the claim has ended, when it may be another's.
+	ctx, cancel := context.WithDeadline(ctx, until)
 	defer cancel()
 	if err := notifier.SendNotification(ctx, message, &slack.SlackNotificationOptions{
 		AlertType: alert,
@@ -106,10 +115,13 @@ func sendReportWhenDue(ctx context.Context, now time.Time, log *logrus.Logger) {
 		Bold:      true,
 	}); err != nil {
 		log.Warnf("[Backup] Failed to send the backup report to Slack: %v", err)
-		if err := config.ReleaseBackupReport(at); err != nil {
-			log.Warnf("[Backup] The backup report will not be tried again: %v", err)
+		if err := config.ReleaseBackupReport(until); err != nil {
+			log.Warnf("[Backup] The backup report is tried again only after %s: %v", reportLease, err)
 		}
 		return
+	}
+	if err := config.FinishBackupReport(at, until); err != nil {
+		log.Errorf("[Backup] The backup report may be sent again: %v", err)
 	}
 	log.Info("[Backup] Backup report sent to Slack")
 }
@@ -146,10 +158,10 @@ func backupReport(at time.Time) (title, text string, alert slack.SlackAlertType,
 	if err != nil {
 		return "", "", "", err
 	}
-	if len(jobs) == 0 && len(runs) == 0 {
-		return "", "", "", nil
+	known, err := infra.RunsKnownSince()
+	if err != nil {
+		return "", "", "", err
 	}
-
 	names := map[int]string{}
 	var missed []reportLine
 	due := 0
@@ -159,11 +171,15 @@ func backupReport(at time.Time) (title, text string, alert slack.SlackAlertType,
 		jobConfig, err := job.Config()
 		names[job.ID()] = job.DisplayName(jobConfig)
 		if job.Enable() == 1 && (err != nil || jobConfig.Schedule != "") && !usable(jobConfig.Schedule, at) {
-			missed = append(missed, reportLine{icon: "❌", name: names[job.ID()], text: "cannot run, its schedule cannot be read"})
+			what := "schedule"
+			if err != nil {
+				what = "configuration"
+			}
+			missed = append(missed, reportLine{icon: "❌", name: names[job.ID()], text: "cannot run, its " + what + " cannot be read"})
 			due++
 			continue
 		}
-		times := missedTimes(job, jobConfig, runs, from, at)
+		times := missedTimes(job, jobConfig, runs, known, from, at)
 		if len(times) == 0 {
 			continue
 		}
@@ -204,10 +220,7 @@ func backupReport(at time.Time) (title, text string, alert slack.SlackAlertType,
 			completed[run.BackupID] = append(completed[run.BackupID], run)
 			total++
 		default:
-			line.text = "failed"
-			if why := reason(run.Message); why != "" {
-				line.text += ", " + why
-			}
+			line.text = "failed, " + failureSummary(run.Message)
 			failed = append(failed, line)
 		}
 	}
@@ -223,6 +236,9 @@ func backupReport(at time.Time) (title, text string, alert slack.SlackAlertType,
 	title += " Backup report · " + at.In(japan).Format("Jan 2")
 
 	due += len(failed) + len(unfinished) + len(running) + total
+	if due == 0 && len(jobs) == 0 {
+		return "", "", "", nil
+	}
 	if due == 0 {
 		return title, "No backup was due.", alert, nil
 	}
@@ -260,8 +276,9 @@ func usable(expression string, now time.Time) bool {
 
 // missedTimes are the times at which a job was due and no run of it began
 // before the next one. Runs get startGrace to begin, so the times of the last
-// moments before a report are left to the next report.
-func missedTimes(job domain.BackupJob, jobConfig domain.Config, runs []domain.RunRecord, from, to time.Time) []time.Time {
+// moments before a report are left to the next report. Whether anything ran
+// before the history is known is not something it can tell.
+func missedTimes(job domain.BackupJob, jobConfig domain.Config, runs []domain.RunRecord, known, from, to time.Time) []time.Time {
 	if job.Enable() != 1 {
 		return nil
 	}
@@ -270,13 +287,16 @@ func missedTimes(job domain.BackupJob, jobConfig domain.Config, runs []domain.Ru
 		return nil
 	}
 	from = from.Add(-startGrace)
+	if known.After(from) {
+		from = known
+	}
 	// Before its last change a job may have been paused, or due at another time.
 	if changed, err := timex.ParseDatabaseTimestamp(job.LastUpdateTime()); err == nil && changed.After(from) {
 		from = changed
 	}
 	runs = slices.DeleteFunc(slices.Clone(runs), func(run domain.RunRecord) bool { return run.BackupID != job.ID() })
 	if len(runs) == 0 {
-		// A run from before there was a history is known by its outcome alone.
+		// A run that could not be added to the history is known by its outcome alone.
 		if last, err := timex.ParseDatabaseTimestamp(job.LastRun().At); err == nil && last.After(from) {
 			from = last
 		}
@@ -345,42 +365,4 @@ func clockTimes(times []time.Time) string {
 		words = append(words, clock(at))
 	}
 	return strings.Join(words, ", ")
-}
-
-// credentials is the user and password part of a URL or of a MySQL address.
-var credentials = regexp.MustCompile(`(\w+://)?[^\s/:@"']+:\S+@`)
-
-// reason is the last part of an error, which is its cause: the parts before it
-// say what was being done. A failed command repeats its output, which can hold
-// the address it was given.
-func reason(message string) string {
-	const limit = 200
-	text := strings.Join(strings.Fields(credentials.ReplaceAllString(message, "$1***@")), " ")
-	// An exit status explains nothing without the command it is from.
-	if last := lastPart(text); last != "" && !strings.HasPrefix(last, "exit status") {
-		text = last
-	}
-	if long := []rune(text); len(long) > limit {
-		return string(long[:limit]) + "…"
-	}
-	return text
-}
-
-// lastPart is what follows the last ": " that is not in brackets, as the one in
-// "Access denied (using password: YES)" is.
-func lastPart(text string) string {
-	depth, start := 0, 0
-	for i := 0; i < len(text); i++ {
-		switch text[i] {
-		case '(':
-			depth++
-		case ')':
-			depth = max(depth-1, 0)
-		case ':':
-			if depth == 0 && strings.HasPrefix(text[i:], ": ") {
-				start = i + 2
-			}
-		}
-	}
-	return text[start:]
 }
