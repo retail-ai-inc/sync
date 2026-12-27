@@ -138,6 +138,7 @@ func TestANewDescriptionOfATableReplacesTheOldShape(t *testing.T) {
 }
 
 // A refused write is told without its values, so this is how the row is found.
+// A text is one of the values, in the key as anywhere: it may be an address.
 func TestAWriteIsNamedByTheKeyOfItsRow(t *testing.T) {
 	r := rendererTo(&bytes.Buffer{}, false)
 	r.Mappings[0].Tables[0].TargetTable = "elsewhere"
@@ -153,10 +154,12 @@ func TestAWriteIsNamedByTheKeyOfItsRow(t *testing.T) {
 	}
 
 	at := time.Date(2026, 1, 2, 3, 4, 5, 60000000, time.UTC)
-	key := bson.D{{Key: "Code", Value: "a b"}, {Key: "Day", Value: at.Truncate(24 * time.Hour)}, {Key: "At", Value: at}}
+	key := bson.D{{Key: "Email", Value: "private@example.com"}, {Key: "Tag", Value: bson.Binary{Data: []byte("private")}},
+		{Key: "Day", Value: at.Truncate(24 * time.Hour)}, {Key: "At", Value: at}, {Key: "Total", Value: decimal(t, "1.50")}, {Key: "Rate", Value: 0.5}}
 	event := &domain.Event{NS: domain.Namespace{DB: "shop", Object: "orders"},
 		Payload: mongo.NewReplaceOneModel().SetFilter(key)}
-	const want = "the row of shop.orders with Code=a b, Day=2026-01-02, At=2026-01-02 03:04:05.06"
+	const want = "the row of shop.orders with Email=<not shown>, Tag=<not shown>, " +
+		"Day=2026-01-02, At=2026-01-02 03:04:05.06, Total=1.50, Rate=0.5"
 	if got := rowOf(event); got != want {
 		t.Errorf("rowOf = %q, want %q", got, want)
 	}

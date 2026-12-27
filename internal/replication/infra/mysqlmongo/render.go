@@ -1,9 +1,7 @@
 package mysqlmongo
 
 import (
-	"fmt"
 	"strings"
-	"time"
 
 	"github.com/go-mysql-org/go-mysql/canal"
 	"github.com/go-mysql-org/go-mysql/schema"
@@ -150,8 +148,7 @@ func (s *shape) remove(ns domain.Namespace, row []interface{}) (*domain.Event, e
 }
 
 // rowOf names the row a write is about by its key, for an error somebody has to
-// act on. No field security rule may cover a key, so there is nothing in it to
-// keep out of a log.
+// act on.
 func rowOf(event *domain.Event) string {
 	var address interface{}
 	switch write := event.Payload.(type) {
@@ -163,11 +160,7 @@ func rowOf(event *domain.Event) string {
 	key, _ := address.(bson.D)
 	parts := make([]string, 0, len(key))
 	for _, column := range key {
-		value := column.Value
-		if at, ok := value.(time.Time); ok {
-			value = strings.TrimSuffix(at.Format("2006-01-02 15:04:05.999999"), " 00:00:00")
-		}
-		parts = append(parts, fmt.Sprintf("%s=%v", column.Key, value))
+		parts = append(parts, keyPart(column.Key, column.Value))
 	}
 	return "the row of " + event.NS.String() + " with " + strings.Join(parts, ", ")
 }

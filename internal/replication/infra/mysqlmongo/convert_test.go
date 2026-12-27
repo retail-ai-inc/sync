@@ -50,6 +50,31 @@ func decimal(t *testing.T, text string) bson.Decimal128 {
 	return d
 }
 
+// The error names the row, the column and the reason, and ends in the log.
+func TestAValueThatCannotBeStoredIsReportedWithoutAnyOfTheRow(t *testing.T) {
+	table := &schema.Table{Schema: "shop", Name: "Members"}
+	table.AddColumn("Email", "varchar(64)", "utf8mb4_bin", "")
+	table.AddColumn("Number", "bigint", "", "")
+	table.AddColumn("JoinedOn", "date", "", "")
+	table.AddColumn("Score", "double", "", "")
+	table.PKColumns = []int{0, 1}
+	s := shapeFor(t, table, security.TableSecurity{})
+
+	for want, row := range map[string][]interface{}{
+		"shop.Members.JoinedOn (date) of the row with Email=<not shown>, Number=7 cannot be stored in MongoDB: " +
+			"it is not a date that exists": {"private@example.com", int64(7), "2026-02-31", 1.5},
+		"shop.Members.Score (double) of the row with Email=<not shown>, Number=7 cannot be stored in MongoDB: " +
+			"it does not read as a number": {[]byte("private@example.com"), []byte("7"), []byte("2026-02-28"), []byte("31 private")},
+		// The key itself is what cannot be read.
+		"shop.Members.Number (bigint) of the row with Email=<not shown>, Number=<not shown> cannot be stored in " +
+			"MongoDB: it does not read as an integer": {"private@example.com", "31 private", "2026-02-28", 1.5},
+	} {
+		if _, err := s.document(row); !domain.IsUnrecoverable(err) || !strings.HasSuffix(err.Error(), want) {
+			t.Errorf("err = %v\nwant %s", err, want)
+		}
+	}
+}
+
 // A failure means a row's document depends on whether the copy or the stream
 // carried it, so a comparison would report differences that are not in the data.
 func TestTheCopyAndTheStreamGiveOneDocument(t *testing.T) {

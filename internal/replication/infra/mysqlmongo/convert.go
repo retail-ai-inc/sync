@@ -112,13 +112,24 @@ func (s *shape) address(row []interface{}) (bson.D, string, error) {
 func (s *shape) describe(row []interface{}) string {
 	parts := make([]string, 0, len(s.identity))
 	for _, i := range s.identity {
-		value := row[i]
-		if text, ok := value.([]byte); ok {
-			value = string(text)
-		}
-		parts = append(parts, fmt.Sprintf("%s=%v", s.columns[i].Name, value))
+		// One that cannot be converted is not shown either.
+		value, _, _ := s.columns[i].convert(row[i])
+		parts = append(parts, keyPart(s.columns[i].Name, value))
 	}
 	return strings.Join(parts, ", ")
+}
+
+// keyPart shows one column of a key, as it is stored in MongoDB, in an error. A
+// number or a date finds the row and says nothing else. A text can be somebody's
+// e-mail address or telephone number, and an error ends in the log.
+func keyPart(name string, value interface{}) string {
+	switch v := value.(type) {
+	case int64, float64, bson.Decimal128:
+		return fmt.Sprintf("%s=%v", name, v)
+	case time.Time:
+		return name + "=" + strings.TrimSuffix(v.Format("2006-01-02 15:04:05.999999"), " 00:00:00")
+	}
+	return name + "=<not shown>"
 }
 
 // convert gives a column's value as MongoDB stores it, and beside it the
@@ -259,7 +270,11 @@ func toDouble(value interface{}) (float64, error) {
 	if !ok {
 		return 0, unexpected(value)
 	}
-	return strconv.ParseFloat(text, 64)
+	number, err := strconv.ParseFloat(text, 64)
+	if err != nil {
+		return 0, fmt.Errorf("it does not read as a number")
+	}
+	return number, nil
 }
 
 // toDecimal takes the digits as text and nothing else. An amount that has been
