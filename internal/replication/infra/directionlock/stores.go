@@ -176,14 +176,14 @@ func (s *SQLStore) put(ctx context.Context, c Claim) error {
 		return err
 	}
 
-	// Only this owner's claim, or one nobody has refreshed for long enough to
-	// count as abandoned, may be cleared. Another process's live claim is left
-	// where it is, and the insert below then writes nothing.
+	// Only this owner's claim, the one it replaces, or one nobody has refreshed
+	// for long enough to count as abandoned, may be cleared. Another live claim is
+	// left where it is, and the insert below then writes nothing.
 	stale := c.UpdatedAt.Add(-ConcurrentAfter).Format(time.RFC3339)
 	if _, err := tx.ExecContext(ctx, fmt.Sprintf(
-		"DELETE FROM %s WHERE task_id = %s AND (owner = %s OR updated_at < %s)",
-		s.qualified(), s.arg(1), s.arg(2), s.arg(3)),
-		c.TaskID, c.Owner, stale); err != nil {
+		"DELETE FROM %s WHERE task_id = %s AND (owner = %s OR owner = %s OR updated_at < %s)",
+		s.qualified(), s.arg(1), s.arg(2), s.arg(3), s.arg(4)),
+		c.TaskID, c.Owner, c.replaces(), stale); err != nil {
 		_ = tx.Rollback()
 		return fmt.Errorf("write %s: %w", s.qualified(), err)
 	}
@@ -219,6 +219,18 @@ func (s *SQLStore) put(ctx context.Context, c Claim) error {
 		return fmt.Errorf("%w: task %d on %s", ErrClaimHeld, c.TaskID, s.Endpoint())
 	}
 	return tx.Commit()
+}
+
+func (s *SQLStore) Release(ctx context.Context, taskID int, owner string) error {
+	if err := s.ensure(ctx); err != nil {
+		return err
+	}
+	_, err := s.DB.ExecContext(ctx, fmt.Sprintf("DELETE FROM %s WHERE task_id = %s AND owner = %s",
+		s.qualified(), s.arg(1), s.arg(2)), taskID, owner)
+	if err != nil {
+		return fmt.Errorf("write %s: %w", s.qualified(), err)
+	}
+	return nil
 }
 
 func (s *SQLStore) Remove(ctx context.Context, taskID int) error {
@@ -294,7 +306,7 @@ func (s *MongoStore) Put(ctx context.Context, c Claim) error {
 	// rather than an error to retry.
 	_, err := s.Database.Collection(tableName).UpdateOne(ctx,
 		bson.M{"_id": c.TaskID, "$or": []bson.M{
-			{"owner": c.Owner},
+			{"owner": bson.M{"$in": bson.A{c.Owner, c.replaces()}}},
 			{"updated_unix": bson.M{"$lt": stale}},
 			{"updated_unix": bson.M{"$exists": false}},
 		}},
@@ -303,6 +315,14 @@ func (s *MongoStore) Put(ctx context.Context, c Claim) error {
 	if mongo.IsDuplicateKeyError(err) {
 		return fmt.Errorf("%w: task %d on %s", ErrClaimHeld, c.TaskID, s.Endpoint())
 	}
+	if err != nil {
+		return fmt.Errorf("write %s: %w", tableName, err)
+	}
+	return nil
+}
+
+func (s *MongoStore) Release(ctx context.Context, taskID int, owner string) error {
+	_, err := s.Database.Collection(tableName).DeleteOne(ctx, bson.M{"_id": taskID, "owner": owner})
 	if err != nil {
 		return fmt.Errorf("write %s: %w", tableName, err)
 	}
@@ -365,7 +385,8 @@ local held = redis.call('HGET', KEYS[1], ARGV[1])
 if held then
   local ok, claim = pcall(cjson.decode, held)
   local at = tonumber(redis.call('HGET', KEYS[1], ARGV[1] .. ':at')) or 0
-  if ok and claim.owner ~= ARGV[2] and at >= tonumber(ARGV[3]) then
+  local another = ok and claim.owner ~= ARGV[2] and claim.owner ~= ARGV[6]
+  if another and at >= tonumber(ARGV[3]) then
     return 0
   end
 end
@@ -382,12 +403,34 @@ func (s *RedisStore) Put(ctx context.Context, c Claim) error {
 	field := strconv.Itoa(c.TaskID)
 	taken, err := claimScript.Run(ctx, s.Client, []string{RedisKey},
 		field, c.Owner, c.UpdatedAt.Add(-ConcurrentAfter).Unix(),
-		string(encoded), c.UpdatedAt.Unix()).Int()
+		string(encoded), c.UpdatedAt.Unix(), c.replaces()).Int()
 	if err != nil {
 		return fmt.Errorf("write %s: %w", RedisKey, err)
 	}
 	if taken == 0 {
 		return fmt.Errorf("%w: task %d on %s", ErrClaimHeld, c.TaskID, s.Endpoint())
+	}
+	return nil
+}
+
+// releaseScript removes the claim while it is the caller's. It is a script for
+// the reason claimScript is.
+var releaseScript = goredis.NewScript(`
+local held = redis.call('HGET', KEYS[1], ARGV[1])
+if not held then
+  return 0
+end
+local ok, claim = pcall(cjson.decode, held)
+if ok and claim.owner ~= ARGV[2] then
+  return 0
+end
+return redis.call('HDEL', KEYS[1], ARGV[1], ARGV[1] .. ':at')
+`)
+
+func (s *RedisStore) Release(ctx context.Context, taskID int, owner string) error {
+	err := releaseScript.Run(ctx, s.Client, []string{RedisKey}, strconv.Itoa(taskID), owner).Err()
+	if err != nil {
+		return fmt.Errorf("write %s: %w", RedisKey, err)
 	}
 	return nil
 }

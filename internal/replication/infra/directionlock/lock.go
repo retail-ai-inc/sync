@@ -7,6 +7,7 @@ package directionlock
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -47,10 +48,23 @@ type Claim struct {
 	Role   Role `json:"role"`
 	// Peer identifies the endpoint on the other side, without credentials.
 	Peer string `json:"peer"`
-	// Owner names the process holding the claim, so a stale one can be traced to
-	// something an operator can look at.
+	// Owner names the run holding the claim, by its process, so a stale one can be
+	// traced to something an operator can look at.
 	Owner     string    `json:"owner"`
 	UpdatedAt time.Time `json:"updated_at"`
+
+	// Replaces is the owner whose claim this one may be written over although it
+	// is live, besides its own: the one a run found when it started, of an earlier
+	// run of the same process. It is not stored.
+	Replaces string `json:"-"`
+}
+
+// replaces is Replaces, or the owner itself when there is no other.
+func (c Claim) replaces() string {
+	if c.Replaces == "" {
+		return c.Owner
+	}
+	return c.Replaces
 }
 
 func (c Claim) Fresh(now time.Time, staleAfter time.Duration) bool {
@@ -60,8 +74,12 @@ func (c Claim) Fresh(now time.Time, staleAfter time.Duration) bool {
 type Store interface {
 	// Claims reports every claim on the endpoint, from every task.
 	Claims(ctx context.Context) ([]Claim, error)
-	// Put records one claim, replacing that task's previous one.
+	// Put records one claim, replacing that task's previous one, or reports
+	// ErrClaimHeld when that is live and neither c.Owner's nor c.Replaces'.
 	Put(ctx context.Context, c Claim) error
+	// Release removes a task's claim while it is the owner's.
+	Release(ctx context.Context, taskID int, owner string) error
+	// Remove clears a task's claim whoever holds it.
 	Remove(ctx context.Context, taskID int) error
 	// Endpoint describes the database, for error messages. It must not carry
 	// credentials.
@@ -82,6 +100,9 @@ type Guard struct {
 
 	// newTicker overrides the heartbeat's ticker, for tests.
 	newTicker func(time.Duration) (<-chan time.Time, func())
+
+	// run tells this start of the task from every other. Acquire sets it.
+	run string
 }
 
 func (g *Guard) ticker(interval time.Duration) (<-chan time.Time, func()) {
@@ -106,15 +127,38 @@ func (g *Guard) staleAfter() time.Duration {
 	return DefaultStaleAfter
 }
 
-// owner tells a restarted instance apart from a second one. The hostname by
+// process tells a restarted instance apart from a second one. The hostname by
 // default — a restarted pod keeps its name and takes its claim back, a second
 // replica is refused; SYNC_INSTANCE overrides it where the hostname is not
 // distinctive.
-func (g *Guard) owner() string {
+func (g *Guard) process() string {
 	if g.Owner != "" {
 		return g.Owner
 	}
 	return defaultOwner()
+}
+
+// runLength is how much of a random text names a run.
+const runLength = 8
+
+// owner names this run of the task: its process, and the run itself.
+//
+// The process is not enough. A run that takes too long to stop is left behind
+// when the next one starts, and a pod that comes back has the name of the one
+// before it, which may only have been suspended. The older of the two then ends
+// some time later, and gave up the claim of the one that was replicating.
+func (g *Guard) owner() string {
+	if g.run == "" {
+		return g.process()
+	}
+	return g.process() + "/" + g.run
+}
+
+// ours reports whether an owner is a run of this process. A version from before
+// runs had names recorded the process alone.
+func (g *Guard) ours(owner string) bool {
+	run, named := strings.CutPrefix(owner, g.process()+"/")
+	return owner == g.process() || named && len(run) == runLength
 }
 
 // defaultOwner names this process, so a claim can be traced to something an
@@ -155,7 +199,7 @@ func (c *Conflict) Error() string {
 // replaying one stream from different offsets eventually apply an older version
 // of a record after a newer one, which idempotence does not save.
 func (g *Guard) concurrentWith(existing Claim, now time.Time, endpoint string) *Conflict {
-	if existing.TaskID != g.TaskID || existing.Owner == g.owner() {
+	if existing.TaskID != g.TaskID || g.ours(existing.Owner) {
 		return nil
 	}
 	if !existing.Fresh(now, ConcurrentAfter) {
@@ -206,6 +250,9 @@ const ConcurrentAfter = 3 * HeartbeatInterval
 //   - the target is already another task's target, from a different source
 func (g *Guard) Acquire(ctx context.Context) error {
 	now := g.now()
+	g.run = rand.Text()[:runLength]
+	// Whose claims on this task there are, for this run to replace.
+	found := map[Role]string{}
 
 	targetClaims, err := g.Target.Claims(ctx)
 	if err != nil {
@@ -230,6 +277,9 @@ func (g *Guard) Acquire(ctx context.Context) error {
 		}
 		if conflict := g.concurrentWith(existing, now, g.Target.Endpoint()); conflict != nil {
 			return conflict
+		}
+		if existing.TaskID == g.TaskID {
+			found[RoleTarget] = existing.Owner
 		}
 		if existing.TaskID == g.TaskID || !existing.Fresh(now, g.staleAfter()) {
 			continue
@@ -261,6 +311,9 @@ func (g *Guard) Acquire(ctx context.Context) error {
 		if conflict := g.concurrentWith(existing, now, g.Source.Endpoint()); conflict != nil {
 			return conflict
 		}
+		if existing.TaskID == g.TaskID {
+			found[RoleSource] = existing.Owner
+		}
 		if existing.TaskID == g.TaskID || !existing.Fresh(now, g.staleAfter()) {
 			continue
 		}
@@ -274,11 +327,9 @@ func (g *Guard) Acquire(ctx context.Context) error {
 		}
 	}
 
-	return g.Heartbeat(ctx)
+	return g.record(ctx, found)
 }
 
-// Heartbeat refreshes both claims, which is what keeps them from going stale
-// while the task runs.
 // TargetClaim reports this task's claim on the target, encoded the way the
 // store writes it.
 //
@@ -302,7 +353,13 @@ func (g *Guard) TargetClaim() (string, error) {
 	return string(encoded), nil
 }
 
-func (g *Guard) Heartbeat(ctx context.Context) error {
+// Heartbeat refreshes both claims, which is what keeps them from going stale
+// while the task runs.
+func (g *Guard) Heartbeat(ctx context.Context) error { return g.record(ctx, nil) }
+
+// record writes this run's claim on both sides, over its own or the one it is
+// to replace there.
+func (g *Guard) record(ctx context.Context, replaces map[Role]string) error {
 	now := g.now()
 	owner := g.owner()
 
@@ -312,16 +369,17 @@ func (g *Guard) Heartbeat(ctx context.Context) error {
 		Peer:      g.Target.Endpoint(),
 		Owner:     owner,
 		UpdatedAt: now,
+		Replaces:  replaces[RoleSource],
 	}); err != nil {
 		return claimFailure(g.Source.Endpoint(), err)
 	}
-
 	if err := g.Target.Put(ctx, Claim{
 		TaskID:    g.TaskID,
 		Role:      RoleTarget,
 		Peer:      g.Source.Endpoint(),
 		Owner:     owner,
 		UpdatedAt: now,
+		Replaces:  replaces[RoleTarget],
 	}); err != nil {
 		return claimFailure(g.Target.Endpoint(), err)
 	}
@@ -369,14 +427,17 @@ func (g *Guard) KeepAlive(ctx context.Context, onError func(error)) {
 	}
 }
 
-// Release discards this task's claims, which is what makes a planned failover
+// Release discards this run's claims, which is what makes a planned failover
 // quick rather than a wait on the staleness window. A crash deliberately does
 // not release them — a claim outliving a dead process is why the heartbeat
 // exists.
+//
+// This run's and not the task's: without its claim, the run that has replaced
+// this one could be joined by a third, or by a task the other way round.
 func (g *Guard) Release(ctx context.Context) error {
 	var firstErr error
 	for _, store := range []Store{g.Source, g.Target} {
-		if err := store.Remove(ctx, g.TaskID); err != nil && firstErr == nil {
+		if err := store.Release(ctx, g.TaskID, g.owner()); err != nil && firstErr == nil {
 			firstErr = fmt.Errorf("release the direction claim on %s: %w", store.Endpoint(), err)
 		}
 	}

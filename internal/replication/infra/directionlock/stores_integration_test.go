@@ -6,10 +6,12 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
 	_ "github.com/go-sql-driver/mysql"
+	_ "github.com/lib/pq"
 	goredis "github.com/redis/go-redis/v9"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
@@ -50,19 +52,51 @@ func redisStore(t *testing.T) *RedisStore {
 	return &RedisStore{Client: client, Address: harness.RedisTarget}
 }
 
-// stores is every backend the claim has to behave the same way on. Each test
-// below runs against all of them.
-var stores = map[string]func(*testing.T) store{
-	"mongo": func(t *testing.T) store { return mongoStore(t) },
-	"redis": func(t *testing.T) store { return redisStore(t) },
+func mysqlStore(t *testing.T) *SQLStore {
+	t.Helper()
+	host, port := harness.SplitHostPort(t, harness.MySQLSource)
+	db, err := sql.Open("mysql", dsn.BuildDSNByType("mysql", map[string]string{
+		"user": "root", "password": "root", "host": host, "port": port}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	schema := harness.UniqueName("claims")
+	if _, err := db.Exec("CREATE DATABASE " + schema); err != nil {
+		t.Fatalf("create the schema: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = db.Exec("DROP DATABASE " + schema)
+		_ = db.Close()
+	})
+	return &SQLStore{DB: db, Schema: schema, Address: harness.MySQLSource}
 }
 
-// store is what both of them are.
-type store interface {
-	Endpoint() string
-	Claims(context.Context) ([]Claim, error)
-	Put(context.Context, Claim) error
-	Remove(context.Context, int) error
+func postgresStore(t *testing.T) *SQLStore {
+	t.Helper()
+	host, port := harness.SplitHostPort(t, harness.PostgresTarget)
+	db, err := sql.Open("postgres", fmt.Sprintf(
+		"host=%s port=%s user=root password=root dbname=target_db sslmode=disable", host, port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	schema := harness.UniqueName("claims")
+	if _, err := db.Exec("CREATE SCHEMA " + schema); err != nil {
+		t.Fatalf("create the schema: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = db.Exec("DROP SCHEMA " + schema + " CASCADE")
+		_ = db.Close()
+	})
+	return &SQLStore{DB: db, Schema: schema, Address: harness.PostgresTarget, NumberedPlaceholders: true}
+}
+
+// stores is every backend the claim has to behave the same way on. Each test
+// below runs against all of them.
+var stores = map[string]func(*testing.T) Store{
+	"mongo":      func(t *testing.T) Store { return mongoStore(t) },
+	"redis":      func(t *testing.T) Store { return redisStore(t) },
+	"mysql":      func(t *testing.T) Store { return mysqlStore(t) },
+	"postgresql": func(t *testing.T) Store { return postgresStore(t) },
 }
 
 func TestEveryStoreHoldsAClaimTheSameWay(t *testing.T) {
@@ -210,6 +244,55 @@ func TestTheHolderKeepsRefreshingItsOwnClaim(t *testing.T) {
 	}
 }
 
+// A run may end after another of its process has taken its task over, and what
+// it gives up then is its own claim and not the other's.
+func TestAReplacedRunCannotTouchTheClaimOfTheNext(t *testing.T) {
+	for name, build := range stores {
+		t.Run(name, func(t *testing.T) {
+			s := build(t)
+			ctx := context.Background()
+			claim := func(run, replaces string) Claim {
+				return Claim{TaskID: 41, Role: RoleTarget, Peer: "tokyo:3306", UpdatedAt: time.Now().UTC(),
+					Owner: "host-a/" + run, Replaces: replaces}
+			}
+			if err := s.Put(ctx, claim("first", "")); err != nil {
+				t.Fatalf("Put: %v", err)
+			}
+			if err := s.Put(ctx, claim("next", "host-a/first")); err != nil {
+				t.Fatalf("the task could not be taken over: %v", err)
+			}
+
+			for what, late := range map[string]Claim{
+				"a refresh by the replaced run":                    claim("first", ""),
+				"one that starts and read the claim before it was": claim("third", "host-a/first"),
+			} {
+				if err := s.Put(ctx, late); !errors.Is(err, ErrClaimHeld) {
+					t.Errorf("%s got %v, want ErrClaimHeld", what, err)
+				}
+			}
+			if err := s.Release(ctx, 41, "host-a/first"); err != nil {
+				t.Errorf("Release: %v", err)
+			}
+			if claims, err := s.Claims(ctx); err != nil || len(claims) != 1 || claims[0].Owner != "host-a/next" {
+				t.Fatalf("the store holds %+v (%v), want the claim of the run that took over", claims, err)
+			}
+
+			// Its own claim a run refreshes, and gives up.
+			if err := s.Put(ctx, claim("next", "")); err != nil {
+				t.Errorf("the run that took over could not refresh its claim: %v", err)
+			}
+			for range 2 { // the second time there is none, which is no failure
+				if err := s.Release(ctx, 41, "host-a/next"); err != nil {
+					t.Errorf("Release: %v", err)
+				}
+				if claims, _ := s.Claims(ctx); len(claims) != 0 {
+					t.Errorf("after its release the store holds %+v", claims)
+				}
+			}
+		})
+	}
+}
+
 // A claim nobody has refreshed for long enough is abandoned, and the next
 // process may take it -- otherwise a crashed syncer would block its own task
 // for ever.
@@ -245,20 +328,7 @@ func TestAnAbandonedClaimCanBeTakenOver(t *testing.T) {
 // one of them, which used to stop the task until the supervisor restarted it.
 func TestTasksStartingTogetherOnMySQLAllTakeTheirClaims(t *testing.T) {
 	const tasks, rounds = 8, 10
-	host, port := harness.SplitHostPort(t, harness.MySQLSource)
-	db, err := sql.Open("mysql", dsn.BuildDSNByType("mysql", map[string]string{
-		"user": "root", "password": "root", "host": host, "port": port}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = db.Close() })
-	schema := harness.UniqueName("claims")
-	if _, err := db.Exec("CREATE DATABASE " + schema); err != nil {
-		t.Fatalf("create the schema: %v", err)
-	}
-	t.Cleanup(func() { _, _ = db.Exec("DROP DATABASE " + schema) })
-
-	store := &SQLStore{DB: db, Schema: schema, Address: "mysql"}
+	store := mysqlStore(t)
 	for round := 0; round < rounds; round++ {
 		start, failures := make(chan struct{}), make(chan error, tasks)
 		for i := 1; i <= tasks; i++ {
