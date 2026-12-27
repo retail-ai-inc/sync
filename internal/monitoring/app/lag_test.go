@@ -166,9 +166,9 @@ func TestASlackFailureDoesNotStopTheCheck(t *testing.T) {
 	}
 }
 
-func TestStartLagAlertingStopsWithItsContext(t *testing.T) {
+func TestLagAlertingStopsWithItsContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
-	StartLagAlerting(ctx, nil, quiet(), func() []config.SyncConfig { return nil })
+	new(LagAlerting).Start(ctx, nil, quiet(), func() []config.SyncConfig { return nil })
 	cancel()
 	// Nothing to assert beyond it not panicking or blocking.
 }
@@ -337,25 +337,35 @@ func TestARunningOrDisabledTaskIsNotReportedAsStopped(t *testing.T) {
 // behind, and the checks read either of the two: a task that was running was
 // reported as stopped, again and again.
 func TestATaskChangedToAnotherKindIsJudgedByItsOwnSeries(t *testing.T) {
-	before := metrics.Labels{"task": "9106", "engine": "mysql-mongodb"}
-	metrics.SetTaskUp(before, false)
-	metrics.SetTaskBlocked(before, true)
-	metrics.SetTaskInfo(before, "kyoto:3306/shop", "kobe:27017/shop")
-	t.Cleanup(func() { metrics.Default.Forget(before) })
+	// The series come sorted, and reading the first or the last of them is right
+	// for one of the two.
+	for id, kind := range map[int]struct{ before, now string }{
+		9106: {"mysql-mongodb", "mysql"},
+		9107: {"mysql", "mysql-mongodb"},
+	} {
+		t.Run(kind.now, func(t *testing.T) {
+			before := metrics.Labels{"task": strconv.Itoa(id), "engine": kind.before}
+			metrics.SetTaskUp(before, false)
+			metrics.SetTaskBlocked(before, true)
+			metrics.SetTaskInfo(before, "kyoto:3306/shop", "kobe:27017/shop")
+			now := metrics.Labels{"task": strconv.Itoa(id), "engine": kind.now}
+			metrics.SetTaskUp(now, true)
+			metrics.SetTaskBlocked(now, false)
+			metrics.SetTaskInfo(now, "tokyo:3306/shop", "osaka:3306/shop")
+			t.Cleanup(func() { metrics.Default.Forget(before); metrics.Default.Forget(now) })
 
-	for range 50 { // the series come in no fixed order
-		if said := stoppedFor(t, 9106, true, false, true, 0, time.Hour); len(said) != 0 {
-			t.Fatalf("a running task was reported: %q", said)
-		}
-	}
-
-	now := metrics.Labels{"task": "9106", "engine": "mysql"}
-	metrics.SetTaskInfo(now, "tokyo:3306/shop", "osaka:3306/shop")
-	t.Cleanup(func() { metrics.Default.Forget(now) })
-	for range 50 {
-		if source, target := endpointsOf(now); source != "tokyo:3306/shop" || target != "osaka:3306/shop" {
-			t.Fatalf("the task is said to go from %q to %q", source, target)
-		}
+			n, last, down := &recordingNotifier{configured: true}, map[string]time.Time{}, map[string]time.Time{}
+			tasks := []config.SyncConfig{{ID: id, Enable: true, Type: kind.now}}
+			for _, at := range []time.Time{time.Now(), time.Now().Add(time.Hour)} {
+				checkStopped(context.Background(), n, quiet(), tasks, last, down, at)
+			}
+			if len(n.messages) != 0 {
+				t.Errorf("a running task was reported: %q", n.messages)
+			}
+			if source, target := endpointsOf(now); source != "tokyo:3306/shop" || target != "osaka:3306/shop" {
+				t.Errorf("the task is said to go from %q to %q", source, target)
+			}
+		})
 	}
 }
 
@@ -520,6 +530,44 @@ func TestAReportSlackDidNotTakeIsSentWhenItIsBack(t *testing.T) {
 			t.Errorf("said %q about stops from before the window", n.messages)
 		}
 	})
+}
+
+// How long a task has been down is known to the watcher that a change of the
+// settings starts, or each change would put its report off again.
+func TestATaskThatIsDownIsReportedInTimeAfterTheSettingsChanged(t *testing.T) {
+	labels := metrics.Labels{"task": "9212", "engine": "mysql"}
+	metrics.SetTaskUp(labels, false)
+	t.Cleanup(func() { metrics.Default.Forget(labels) })
+	tasks := []config.SyncConfig{{ID: 9212, Enable: true, Type: "mysql"}}
+
+	var alerting LagAlerting
+	start, before, after := time.Now(), &recordingNotifier{configured: true}, &recordingNotifier{configured: true}
+	alerting.look(context.Background(), before, quiet(), tasks, map[string]time.Time{}, start)
+	alerting.look(context.Background(), after, quiet(), tasks, map[string]time.Time{},
+		start.Add((defaultLagAlertSeconds+1)*time.Second))
+	if len(before.messages) != 0 || len(after.messages) != 1 || !strings.Contains(after.messages[0], "Task: 9212") {
+		t.Errorf("said %q before the change and %q after it, want one report after it", before.messages, after.messages)
+	}
+}
+
+// A watcher can be waiting for its turn when a change of the settings ends it. It
+// knows the tasks as they were before the change.
+func TestAWatcherThatHasEndedDoesNotLookAgain(t *testing.T) {
+	labels := metrics.Labels{"task": "9213", "engine": "mysql"}
+	metrics.SetTaskUp(labels, false)
+	t.Cleanup(func() { metrics.Default.Forget(labels) })
+	tasks := []config.SyncConfig{{ID: 9213, Enable: true, Type: "mysql"}}
+
+	var alerting LagAlerting
+	ended, end := context.WithCancel(context.Background())
+	end()
+	start, n := time.Now(), &recordingNotifier{configured: true}
+	alerting.look(ended, n, quiet(), tasks, map[string]time.Time{}, start)
+	alerting.look(context.Background(), n, quiet(), tasks, map[string]time.Time{},
+		start.Add((defaultLagAlertSeconds+1)*time.Second))
+	if len(n.messages) != 0 {
+		t.Errorf("said %q, counted from what the one that had ended saw", n.messages)
+	}
 }
 
 // silentFor records a task that is running, is not behind, and last heard from

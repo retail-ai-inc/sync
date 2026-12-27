@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/http"
 	"strconv"
 	"strings"
 	"testing"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/retail-ai-inc/sync/internal/platform/config"
 	"github.com/retail-ai-inc/sync/internal/platform/metrics"
+	"github.com/retail-ai-inc/sync/internal/platform/slack/slacktest"
 	"github.com/retail-ai-inc/sync/internal/replication/domain"
 	"github.com/sirupsen/logrus"
 )
@@ -651,40 +653,147 @@ func TestCorrectingAnUnknownEngineClearsItsBlockedSeries(t *testing.T) {
 // What a task reported as the kind it was before is about nothing that exists.
 // Left standing, it said for as long as the process ran that a task was down.
 func TestATaskChangedToAnotherKindLeavesNoSeriesBehind(t *testing.T) {
+	for id, how := range map[int]string{64: "while it ran", 66: "while it was disabled"} {
+		t.Run(how, func(t *testing.T) {
+			s := runWith(t, func(sc config.SyncConfig, _ *config.Config, _ *logrus.Logger) func(context.Context) error {
+				return func(ctx context.Context) error {
+					metrics.SetTaskUp(taskLabels(sc), true)
+					defer metrics.SetTaskUp(taskLabels(sc), false)
+					<-ctx.Done()
+					return nil
+				}
+			})
+			ctx := context.Background()
+
+			before := baseTask()
+			before.ID, before.Type = id, "mysql-mongodb"
+			after := before
+			after.Type = "mongodb"
+			t.Cleanup(func() { metrics.Default.Forget(taskLabels(after)) })
+			other := baseTask()
+			other.ID, other.Type = id+1, "mysql-mongodb"
+			t.Cleanup(func() { metrics.Default.Forget(taskLabels(other)) })
+			for _, sc := range []config.SyncConfig{before, other} {
+				metrics.CountRestart(taskLabels(sc))
+				metrics.SetRowCounts(taskLabels(sc), 1, 1, time.Now())
+				t.Cleanup(func() { metrics.ForgetRowCounts(taskLabels(sc)) })
+			}
+
+			s.apply(ctx, cfgWith(before, other))
+			if how == "while it was disabled" {
+				disabled := before
+				disabled.Enable = false
+				s.apply(ctx, cfgWith(disabled, other))
+				disabled.Type = after.Type
+				s.apply(ctx, cfgWith(disabled, other))
+			}
+			s.apply(ctx, cfgWith(after, other))
+
+			for _, name := range []string{metrics.TaskUp, metrics.TaskBlocked, metrics.RestartsTotal, metrics.SourceRows} {
+				kept := false
+				for _, sample := range append(metrics.Default.Snapshot(name), metrics.RowCounts.Snapshot(name)...) {
+					if sample.Labels["task"] == strconv.Itoa(id) && sample.Labels["engine"] == "mysql-mongodb" {
+						t.Errorf("%s is still %v for the kind the task was before", name, sample.Value)
+					}
+					kept = kept || sample.Labels["task"] == strconv.Itoa(id+1)
+				}
+				if !kept {
+					t.Errorf("%s of the other task is gone too", name)
+				}
+			}
+		})
+	}
+}
+
+// A task that does not stop in time is left behind, and it says that it is down
+// when it ends at last, with the task running as another kind by then.
+func TestATaskThatEndsLateLeavesNoSeriesOfTheKindItWas(t *testing.T) {
+	restore := drainTimeout
+	drainTimeout = 20 * time.Millisecond
+	t.Cleanup(func() { drainTimeout = restore })
+	end := make(chan struct{})
 	s := runWith(t, func(sc config.SyncConfig, _ *config.Config, _ *logrus.Logger) func(context.Context) error {
 		return func(ctx context.Context) error {
 			metrics.SetTaskUp(taskLabels(sc), true)
 			defer metrics.SetTaskUp(taskLabels(sc), false)
 			<-ctx.Done()
+			if sc.Type == "mysql-mongodb" {
+				<-end
+			}
 			return nil
 		}
 	})
-	ctx := context.Background()
-
 	before := baseTask()
-	before.ID, before.Type = 64, "mysql-mongodb"
+	before.ID, before.Type = 70, "mysql-mongodb"
 	after := before
 	after.Type = "mongodb"
-	t.Cleanup(func() { metrics.Default.Forget(taskLabels(after)) })
-	other := baseTask()
-	other.ID, other.Type = 65, "mysql-mongodb"
-	t.Cleanup(func() { metrics.Default.Forget(taskLabels(other)) })
-	metrics.CountRestart(taskLabels(before))
-	metrics.CountRestart(taskLabels(other))
+	t.Cleanup(func() { metrics.Default.Forget(metrics.Labels{"task": "70"}) })
 
-	s.apply(ctx, cfgWith(before, other))
-	s.apply(ctx, cfgWith(after, other))
-
-	for _, name := range []string{metrics.TaskUp, metrics.TaskBlocked, metrics.RestartsTotal} {
-		kept := false
+	s.apply(context.Background(), cfgWith(before))
+	left := s.running[before.ID]
+	s.apply(context.Background(), cfgWith(after))
+	close(end)
+	<-left.done
+	for _, name := range []string{metrics.TaskUp, metrics.TaskBlocked} {
 		for _, sample := range metrics.Default.Snapshot(name) {
-			if sample.Labels["task"] == "64" && sample.Labels["engine"] == "mysql-mongodb" {
-				t.Errorf("%s is still %v for the kind the task was before", name, sample.Value)
+			if sample.Labels["task"] == "70" && sample.Labels["engine"] != "mongodb" {
+				t.Errorf("%s is %v again for the kind the task was before", name, sample.Value)
 			}
-			kept = kept || sample.Labels["task"] == "65"
 		}
-		if !kept && name == metrics.RestartsTotal {
-			t.Errorf("%s of the other task is gone too", name)
+	}
+}
+
+// The report of a task that keeps stopping is made once, at a stop. Slack did not
+// take it because the webhook was wrong, and correcting that is a change of the
+// settings, which starts the alerting again.
+func TestAReportThatWasNotTakenArrivesOnceTheWebhookIsCorrected(t *testing.T) {
+	refused, arrived := make(chan string, 100), make(chan string, 100)
+	slacktest.Serve(t, func(w http.ResponseWriter, r *http.Request) {
+		said, _ := io.ReadAll(r.Body)
+		if r.URL.Path != "/services/T0/B0/CORRECTED" {
+			http.Error(w, "no_service", http.StatusNotFound)
+			refused <- string(said)
+			return
 		}
+		arrived <- string(said)
+	})
+	s := runWith(t, func(sc config.SyncConfig, _ *config.Config, _ *logrus.Logger) func(context.Context) error {
+		return func(ctx context.Context) error {
+			metrics.SetTaskUp(taskLabels(sc), true)
+			<-ctx.Done()
+			return nil
+		}
+	})
+	s.lagAlerting.Every = 5 * time.Millisecond
+
+	task := baseTask()
+	task.ID = 68
+	t.Cleanup(func() { metrics.Default.Forget(taskLabels(task)) })
+	cfg := cfgWith(task)
+	cfg.SlackWebhookURL = slacktest.Webhook
+	s.apply(context.Background(), cfg)
+
+	timeout := time.After(10 * time.Second)
+	for told := false; !told; {
+		metrics.CountRestart(taskLabels(task))
+		select {
+		case said := <-refused:
+			told = strings.Contains(said, "keeps stopping")
+		case <-time.After(20 * time.Millisecond):
+		case <-timeout:
+			t.Fatal("a task that keeps stopping was not reported")
+		}
+	}
+
+	corrected := cfgWith(task)
+	corrected.SlackWebhookURL = "https://hooks.slack.com/services/T0/B0/CORRECTED"
+	s.apply(context.Background(), corrected)
+	select {
+	case said := <-arrived:
+		if !strings.Contains(said, "keeps stopping") {
+			t.Errorf("the first message to arrive is %s, want the report that was not taken", said)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the report that Slack did not take was forgotten when the webhook was corrected")
 	}
 }

@@ -297,6 +297,27 @@ func TestTheFiguresComeFromTheReplicationCounters(t *testing.T) {
 	}
 }
 
+// A task that was of another kind before left the word of that kind behind that
+// it is not running.
+func TestAStreamIsActiveByWhatItsTaskSaysNow(t *testing.T) {
+	now := metrics.Labels{"task": "9201", "engine": "mongodb"}
+	before := metrics.Labels{"task": "9201", "engine": "mysql-mongodb"}
+	orders := metrics.Labels{"task": "9201", "engine": "mongodb", "collection": "orders", "source": "shop"}
+	t.Cleanup(func() {
+		for _, labels := range []metrics.Labels{now, before, orders} {
+			metrics.Default.Forget(labels)
+		}
+	})
+	metrics.Applied(orders, 5)
+	for _, running := range []bool{true, false} {
+		metrics.SetTaskUp(now, running)
+		metrics.SetTaskUp(before, !running)
+		if stream := changeStreamActivity(9201)["shop.orders"]; stream == nil || stream.Active != running {
+			t.Errorf("the stream is shown as %+v, want active to be %v", stream, running)
+		}
+	}
+}
+
 // TestATaskWithNoActivityWritesNothing is the other half: a task whose syncers
 // have recorded nothing has no streams to report, and inventing rows of zeroes
 // for it is what made the old table so misleading.

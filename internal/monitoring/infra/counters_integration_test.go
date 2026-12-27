@@ -3,6 +3,7 @@
 package infra
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"fmt"
@@ -633,8 +634,15 @@ func TestARenamedCollectionIsCountedWithItsQuery(t *testing.T) {
 	}
 }
 
-// The daily summary compares a renamed target on the same terms as its source.
-func TestTheDailySummaryCountsARenamedCollectionWithItsQuery(t *testing.T) {
+// The daily summary compares a renamed target on the same terms as its source,
+// and one whose name was left out under the name of its source.
+func TestTheDailySummaryCountsBothCollectionsWithTheirQuery(t *testing.T) {
+	for _, target := range []string{"orders_dr", ""} {
+		t.Run("target "+target, func(t *testing.T) { dailySummaryCounts(t, target) })
+	}
+}
+
+func dailySummaryCounts(t *testing.T, target string) {
 	useMonitoringDB(t)
 	logger, out := captureLog()
 
@@ -646,14 +654,14 @@ func TestTheDailySummaryCountsARenamedCollectionWithItsQuery(t *testing.T) {
 	end := time.Date(2026, 1, 10, 23, 59, 59, 999999999, jst)
 	database := harness.UniqueName("renamed_daily")
 	seedCompanies(t, harness.MongoSource, database, "orders", start)
-	seedCompanies(t, harness.MongoTarget, database, "orders_dr", start)
+	seedCompanies(t, harness.MongoTarget, database, cmp.Or(target, "orders"), start)
 
 	LogYesterdayMongoDBVolume(context.Background(), config.SyncConfig{
 		ID: harness.UniqueTaskID(), Type: "mongodb",
 		SourceConnection: mongoTestURI(t, harness.MongoSource, database),
 		TargetConnection: mongoTestURI(t, harness.MongoTarget, database),
 		Mappings: []config.DatabaseMapping{{Tables: []config.TableMapping{{
-			SourceTable: "orders", TargetTable: "orders_dr",
+			SourceTable: "orders", TargetTable: target,
 			CountQuery: map[string]interface{}{"conditions": []map[string]interface{}{
 				{"table": "orders", "field": "companyId", "operator": "=", "value": "1"},
 				{"table": "orders", "field": "created_at", "operator": "dateRange", "value": "daily"},

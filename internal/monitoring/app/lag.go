@@ -1,12 +1,14 @@
 package app
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"math"
 	"os"
 	"sort"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/retail-ai-inc/sync/internal/platform/config"
@@ -63,23 +65,39 @@ func lagThreshold() float64 {
 	return seconds
 }
 
-// StartLagAlerting watches the recorded replication lag and reports a task
-// that has fallen too far behind. Nothing watched it before: a task could be
+// LagAlerting watches the recorded replication lag and reports a task that has
+// fallen too far behind, or stopped. Nothing watched it before: a task could be
 // an hour behind, or stalled entirely, and the only sign was a graph nobody
 // had because there were no metrics either.
 //
-// tasks reports the current task list: a task somebody switched off is not one
-// that stopped.
-func StartLagAlerting(ctx context.Context, cfg *config.Config, log *logrus.Logger,
+// It belongs to the process. A change of the settings starts another watcher,
+// and what it remembers about the tasks is there for that one too: with a new
+// one, a report that Slack had not taken was forgotten just when somebody
+// corrected the webhook.
+type LagAlerting struct {
+	// Every is how often the tasks are looked at, lagCheckInterval unless it is set.
+	Every time.Duration
+
+	// mu is held for a whole look, since the last one of a watcher can meet the
+	// first of the next.
+	mu        sync.Mutex
+	downSince map[string]time.Time
+	falls     map[string]*fallRecord
+}
+
+// Start watches until the context is done. tasks reports the current task list:
+// a task somebody switched off is not one that stopped.
+func (a *LagAlerting) Start(ctx context.Context, cfg *config.Config, log *logrus.Logger,
 	tasks func() []config.SyncConfig) {
 	watch(func() {
 		var n notifier
 		if cfg != nil {
 			n = slack.NewSlackNotifierFromConfig(cfg, log)
 		}
-		lastAlert, downSince := map[string]time.Time{}, map[string]time.Time{}
-		falls := map[string]*fallRecord{}
-		ticker := time.NewTicker(lagCheckInterval)
+		// Of this watcher alone: what still lasts is said again at once under the
+		// new settings.
+		lastAlert := map[string]time.Time{}
+		ticker := time.NewTicker(cmp.Or(a.Every, lagCheckInterval))
 		defer ticker.Stop()
 
 		for {
@@ -87,14 +105,28 @@ func StartLagAlerting(ctx context.Context, cfg *config.Config, log *logrus.Logge
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				checkLag(ctx, n, log, lastAlert, time.Now())
-				checkSilent(ctx, n, log, lastAlert, time.Now())
-				checkDeadLetters(ctx, n, log, lastAlert, time.Now())
-				checkStopped(ctx, n, log, tasks(), lastAlert, downSince, time.Now())
-				checkFalling(ctx, n, log, tasks(), lastAlert, falls, time.Now())
+				a.look(ctx, n, log, tasks(), lastAlert, time.Now())
 			}
 		}
 	})
+}
+
+func (a *LagAlerting) look(ctx context.Context, n notifier, log *logrus.Logger, tasks []config.SyncConfig,
+	lastAlert map[string]time.Time, now time.Time) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if ctx.Err() != nil {
+		// Its place was taken while it waited, by one that knows the tasks as they are.
+		return
+	}
+	if a.falls == nil {
+		a.downSince, a.falls = map[string]time.Time{}, map[string]*fallRecord{}
+	}
+	checkLag(ctx, n, log, lastAlert, now)
+	checkSilent(ctx, n, log, lastAlert, now)
+	checkDeadLetters(ctx, n, log, lastAlert, now)
+	checkStopped(ctx, n, log, tasks, lastAlert, a.downSince, now)
+	checkFalling(ctx, n, log, tasks, lastAlert, a.falls, now)
 }
 
 // notifier is the part of the Slack client this needs, so the check can be

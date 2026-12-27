@@ -209,15 +209,17 @@ func TestAWebhookThatRefusesIsReported(t *testing.T) {
 
 func TestATaskThatCannotConnectNamesItsTables(t *testing.T) {
 	logger, _ := captureBackgroundLog()
+	// A mapping may leave the target's name out when it is the same.
 	table := func(name, operator string) config.TableMapping {
-		return config.TableMapping{SourceTable: name, TargetTable: name, CountQuery: map[string]interface{}{
+		return config.TableMapping{SourceTable: name, CountQuery: map[string]interface{}{
 			"conditions": []map[string]interface{}{{"field": "created_at", "operator": operator, "value": "daily"}}}}
 	}
 	counts := LogYesterdayMongoDBVolume(context.Background(), config.SyncConfig{
 		ID: 3, Type: "mongodb", SourceConnection: "mongodb://127.0.0.1:1/shop", TargetConnection: "nonsense://h/dr",
 		Mappings: []config.DatabaseMapping{{Tables: []config.TableMapping{table("orders", "dateRange"), table("users", "=")}}},
 	}, logger, reportedDay, reportedDay)
-	if len(counts) != 1 || counts[0].Source != "shop.orders" || !counts[0].failed() {
+	if len(counts) != 1 || counts[0].Source != "shop.orders" || !strings.HasSuffix(counts[0].Target, ".orders") ||
+		!counts[0].failed() {
 		t.Errorf("reported %+v, want the one table that has a date condition", counts)
 	}
 }

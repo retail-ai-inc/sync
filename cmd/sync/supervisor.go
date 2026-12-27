@@ -124,9 +124,13 @@ type supervisor struct {
 	// credentials the MongoDB syncer alerts through.
 	global  *config.Config
 	running map[int]*runningTask
+	// reported holds what each task's series were last published under, also while
+	// it is stopped. tasksMu guards it.
+	reported map[int]metrics.Labels
 
 	monitorFingerprint string
 	monitorCancel      context.CancelFunc
+	lagAlerting        app.LagAlerting
 
 	// tasksMu guards tasks, which is the task list as of the last reload.
 	//
@@ -150,8 +154,8 @@ type supervisor struct {
 }
 
 func newSupervisor(log *logrus.Logger) *supervisor {
-	return &supervisor{log: log, running: map[int]*runningTask{}, build: syncerFor,
-		reloadEvery: configReloadInterval}
+	return &supervisor{log: log, running: map[int]*runningTask{}, reported: map[int]metrics.Labels{},
+		build: syncerFor, reloadEvery: configReloadInterval}
 }
 
 func (s *supervisor) apply(ctx context.Context, cfg *config.Config) {
@@ -183,12 +187,6 @@ func (s *supervisor) apply(ctx context.Context, cfg *config.Config) {
 			s.log.Infof("Task %d is no longer enabled, stopping it", id)
 		}
 		s.stop(id)
-		if keep && taskLabels(wanted)["engine"] != task.labels["engine"] {
-			// Of another kind from here on, so what it said as the one before says
-			// nothing about it: left standing, its task_up=0 reads as a task that is
-			// down for as long as this process runs.
-			metrics.Default.Forget(task.labels)
-		}
 	}
 
 	for id, sc := range desired {
@@ -267,6 +265,19 @@ func taskLabels(sc config.SyncConfig) metrics.Labels {
 }
 
 func (s *supervisor) start(parentCtx context.Context, sc config.SyncConfig) {
+	labels := taskLabels(sc)
+	s.tasksMu.Lock()
+	before, ran := s.reported[sc.ID]
+	s.reported[sc.ID] = labels
+	s.tasksMu.Unlock()
+	if ran && before["engine"] != labels["engine"] {
+		// Of another kind than it was, so what it said then says nothing about it:
+		// left standing, its task_up=0 reads as a task that is down for as long as
+		// this process runs.
+		metrics.Default.Forget(before)
+		metrics.ForgetRowCounts(metrics.Labels{"task": before["task"]})
+	}
+
 	syncer := s.build(sc, s.global, s.log)
 	if syncer == nil {
 		// Recorded as blocked rather than left out of the map. A task that is not
@@ -283,16 +294,16 @@ func (s *supervisor) start(parentCtx context.Context, sc config.SyncConfig) {
 			cancel:      func() {},
 			done:        done,
 			blocked:     true,
-			labels:      taskLabels(sc),
+			labels:      labels,
 		}
-		metrics.SetTaskBlocked(taskLabels(sc), true)
+		metrics.SetTaskBlocked(labels, true)
 		return
 	}
 
 	ctx, cancel := context.WithCancel(parentCtx)
 	done := make(chan struct{})
 	task := &runningTask{fingerprint: fingerprint(sc), cancel: cancel, done: done,
-		labels: taskLabels(sc)}
+		labels: labels}
 	s.running[sc.ID] = task
 
 	go func() {
@@ -303,7 +314,16 @@ func (s *supervisor) start(parentCtx context.Context, sc config.SyncConfig) {
 		// had while it was healthy -- and an alert reading a gauge that never
 		// moves again never fires. Clearing them makes the series absent, and
 		// leaves task_up=0 as the thing to alert on.
-		defer metrics.Default.ForgetStale(taskLabels(sc))
+		defer func() {
+			metrics.Default.ForgetStale(labels)
+			s.tasksMu.RLock()
+			now := s.reported[sc.ID]
+			s.tasksMu.RUnlock()
+			if now["engine"] != labels["engine"] {
+				// It took so long to stop that the task runs as another kind already.
+				metrics.Default.Forget(labels)
+			}
+		}()
 		// A panic here used to end the process, and with it every other task: four
 		// replication links stopped because one of them dereferenced something.
 		// It becomes this task's error, which reconsider restarts with backoff --
@@ -311,7 +331,7 @@ func (s *supervisor) start(parentCtx context.Context, sc config.SyncConfig) {
 		// from a point the target agrees with.
 		task.err = resilience.Guard(func() error { return syncer(ctx) })
 	}()
-	metrics.SetTaskBlocked(taskLabels(sc), false)
+	metrics.SetTaskBlocked(labels, false)
 	warnAboutRetiredPaths(sc, s.log)
 	s.log.Infof("Task %d (%s) started", sc.ID, sc.Type)
 }
@@ -411,7 +431,7 @@ func (s *supervisor) applyMonitoring(ctx context.Context, cfg *config.Config) {
 	monitorCtx, cancel := context.WithCancel(ctx)
 	s.monitorCancel = cancel
 
-	app.StartLagAlerting(monitorCtx, cfg, s.log, s.currentTasks)
+	s.lagAlerting.Start(monitorCtx, cfg, s.log, s.currentTasks)
 	app.StartConsistencyChecks(monitorCtx, cfg, s.log, s.currentTasks)
 	if cfg.EnableTableRowCountMonitoring {
 		app.StartRowCountMonitoring(monitorCtx, cfg, s.log, rowCountInterval(cfg), s.currentTasks)
