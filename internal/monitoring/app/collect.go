@@ -21,7 +21,14 @@ func StartRowCountMonitoring(ctx context.Context, cfg *config.Config, log *logru
 	interval time.Duration, tasks func() []config.SyncConfig) {
 	ticker := time.NewTicker(interval)
 
+	hour, minute, err := config.ParseDailyReportTime(cfg.DailyReportTime)
+	if err != nil {
+		log.Warnf("[Monitor] %v, so the daily summary keeps its default time", err)
+		hour, minute, _ = config.ParseDailyReportTime("")
+	}
+
 	watch(func() {
+		var last time.Time
 		for {
 			select {
 			case <-ctx.Done():
@@ -34,13 +41,7 @@ func StartRowCountMonitoring(ctx context.Context, cfg *config.Config, log *logru
 				}
 
 				now := time.Now().In(jst)
-				nextRunTime := time.Date(now.Year(), now.Month(), now.Day(), 0, 5, 0, 0, jst)
-
-				// If it's already past 00:05 today, schedule for tomorrow
-				if now.After(nextRunTime) {
-					nextRunTime = nextRunTime.AddDate(0, 0, 1)
-				}
-
+				nextRunTime := nextDailyReport(now, last, hour, minute)
 				durationUntilRun := nextRunTime.Sub(now)
 				log.Infof("[Monitor] Daily summary scheduled to run at: %s (in %v)",
 					nextRunTime.Format("2006-01-02 15:04:05 JST"), durationUntilRun)
@@ -50,7 +51,8 @@ func StartRowCountMonitoring(ctx context.Context, cfg *config.Config, log *logru
 					return
 				case <-time.After(durationUntilRun):
 					// Run daily summary for dateRange tables
-					logYesterdayDataVolume(ctx, cfg, log)
+					logYesterdayDataVolume(ctx, nextRunTime, tasks(), log)
+					last = nextRunTime
 				}
 			}
 		}
@@ -99,17 +101,26 @@ func countAndLogTables(ctx context.Context, sc config.SyncConfig, log *logrus.Lo
 	}
 }
 
-func logYesterdayDataVolume(ctx context.Context, cfg *config.Config, log *logrus.Logger) {
+// nextDailyReport is the first time after now, and after the last report, that
+// the clock reads hour:minute where now is. The timer can fire a moment before
+// the clock gets there, and the same report would come next again.
+func nextDailyReport(now, last time.Time, hour, minute int) time.Time {
+	if last.After(now) {
+		now = last.In(now.Location())
+	}
+	next := time.Date(now.Year(), now.Month(), now.Day(), hour, minute, 0, 0, now.Location())
+	if !next.After(now) {
+		next = next.AddDate(0, 0, 1)
+	}
+	return next
+}
+
+// logYesterdayDataVolume counts the day before a time. That is the time the
+// summary was due, because the timer can fire a moment before the clock gets there.
+func logYesterdayDataVolume(ctx context.Context, due time.Time, tasks []config.SyncConfig, log *logrus.Logger) {
 	log.Infof("[Monitor] Starting daily summary for yesterday's data volume...")
 
-	jst, err := time.LoadLocation("Asia/Tokyo")
-	if err != nil {
-		log.Warnf("[Monitor] Failed to load JST timezone: %v, falling back to local time", err)
-		jst = time.Local
-	}
-
-	now := time.Now().In(jst)
-	yesterday := now.AddDate(0, 0, -1)
+	yesterday, jst := due.AddDate(0, 0, -1), due.Location()
 	yesterdayStart := time.Date(yesterday.Year(), yesterday.Month(), yesterday.Day(), 0, 0, 0, 0, jst)
 	yesterdayEnd := time.Date(yesterday.Year(), yesterday.Month(), yesterday.Day(), 23, 59, 59, 999999999, jst)
 
@@ -117,19 +128,27 @@ func logYesterdayDataVolume(ctx context.Context, cfg *config.Config, log *logrus
 		yesterdayStart.Format("2006-01-02 15:04:05"), yesterdayEnd.Format("2006-01-02 15:04:05"))
 
 	var covered, skipped []string
-	for _, sc := range cfg.SyncConfigs {
+	var counts []infra.DailyCount
+	for _, sc := range tasks {
 		if !sc.Enable {
 			continue
 		}
 
 		switch strings.ToLower(sc.Type) {
 		case "mongodb":
-			infra.LogYesterdayMongoDBVolume(ctx, sc, log, yesterdayStart, yesterdayEnd)
+			counts = append(counts, infra.LogYesterdayMongoDBVolume(ctx, sc, log, yesterdayStart, yesterdayEnd)...)
 			covered = append(covered, strconv.Itoa(sc.ID))
 		default:
 			skipped = append(skipped, fmt.Sprintf("%d (%s)", sc.ID, sc.Type))
 		}
 	}
+
+	if ctx.Err() != nil {
+		// The counts that were cut short read as failures, and are not.
+		log.Warn("[Monitor] Stopped during the daily summary, so it was not reported")
+		return
+	}
+	infra.SendDailyReport(ctx, due, counts, log)
 
 	// "Daily summary completed" used to be printed whatever had happened, and
 	// only MongoDB is implemented — so a MySQL task with a dateRange condition

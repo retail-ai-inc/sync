@@ -150,7 +150,7 @@ func (e *BackupExecutor) executeExternalMongoExportWithOptions(ctx context.Conte
 	} else {
 		logrus.Infof("[BackupExecutor] ✅ Mongoexport completed: %d records, %.2f MB", recordCount, fileSize)
 		reportIfEmpty("MongoDB", collection, int64(recordCount), queryDescription)
-		e.countRecords(int64(recordCount))
+		e.countRecords(collection, int64(recordCount))
 	}
 
 	return nil

@@ -2,8 +2,10 @@ package export
 
 import (
 	"os"
+	"slices"
 	"sync"
 
+	"github.com/retail-ai-inc/sync/internal/backup/domain"
 	"github.com/sirupsen/logrus"
 )
 
@@ -30,13 +32,23 @@ func (t Tally) Empty() bool { return t.Records == 0 && t.Bytes == 0 }
 type tally struct {
 	mu sync.Mutex
 	Tally
+	tables []domain.TableRows
 }
 
 // countRecords adds what one object's export held.
-func (e *BackupExecutor) countRecords(records int64) {
+func (e *BackupExecutor) countRecords(table string, records int64) {
 	e.tally.mu.Lock()
 	defer e.tally.mu.Unlock()
 	e.tally.Records += records
+	e.tally.tables = append(e.tally.tables, domain.TableRows{Table: table, Rows: records})
+}
+
+// Tables reports the rows of each table that were counted. A MySQL dump in SQL
+// and a copy of the control database are not counted, so they are not here.
+func (e *BackupExecutor) Tables() []domain.TableRows {
+	e.tally.mu.Lock()
+	defer e.tally.mu.Unlock()
+	return slices.Clone(e.tally.tables)
 }
 
 // countUpload adds a file that reached the destination, by its size on disk.

@@ -106,3 +106,51 @@ func TestTheSettingsRowIsNotOverwritten(t *testing.T) {
 		t.Errorf("log_level = %q, want the configured value kept", level)
 	}
 }
+
+// What ran before an upgrade is not in the history, so the time of the upgrade
+// is kept, and a restart must not move it.
+func TestTheStartOfTheBackupHistoryIsKept(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sync.db")
+	t.Setenv("SYNC_DB_PATH", path)
+	older, err := sql.Open("sqlite3", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer older.Close()
+	if _, err := older.Exec(`
+CREATE TABLE config_global (
+    id                                INTEGER PRIMARY KEY,
+    enable_table_row_count_monitoring INTEGER NOT NULL,
+    log_level                         TEXT    NOT NULL,
+    monitor_interval                  INTEGER NOT NULL
+);
+INSERT INTO config_global VALUES (1, 0, 'info', 60);`); err != nil {
+		t.Fatal(err)
+	}
+	since := func() (recorded string, recent bool) {
+		t.Helper()
+		ensured.Delete(path)
+		db, err := OpenSQLiteDB()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		if err := db.QueryRow(`SELECT COALESCE(backup_runs_since, ''),
+			COALESCE(backup_runs_since, '') BETWEEN datetime('now', '-1 minute') AND datetime('now')
+			FROM config_global WHERE id = 1`).Scan(&recorded, &recent); err != nil {
+			t.Fatal(err)
+		}
+		return recorded, recent
+	}
+
+	if at, recent := since(); !recent {
+		t.Errorf("an upgraded database keeps a history since %q", at)
+	}
+	const first = "2026-01-01 00:00:00"
+	if _, err := older.Exec(`UPDATE config_global SET backup_runs_since = ?`, first); err != nil {
+		t.Fatal(err)
+	}
+	if at, _ := since(); at != first {
+		t.Errorf("a restart moved the start of the history to %q", at)
+	}
+}

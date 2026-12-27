@@ -96,6 +96,7 @@ func TestTheGlobalFingerprintNoticesTheSettingsThatUsedToBeIgnored(t *testing.T)
 		"slack webhook":     func(c *config.Config) { c.SlackWebhookURL = "https://hooks.example.com/x" },
 		"slack channel":     func(c *config.Config) { c.SlackChannel = "#alerts" },
 		"log level":         func(c *config.Config) { c.LogLevel = "debug" },
+		"daily report time": func(c *config.Config) { c.DailyReportTime = "09:30" },
 	}
 
 	for name, change := range tests {
