@@ -120,7 +120,7 @@ func (s *Syncer) Start(ctx context.Context) error {
 	if err := mysql.CheckContinues(ctx, source, position); err != nil {
 		return err
 	}
-	go run.watchSource(ctx, source, s.logger)
+	go run.watchSource(ctx, source, s.logger, sourceCheckEvery)
 	if err := forgetFinishedCopy(ctx, store); err != nil {
 		return err
 	}

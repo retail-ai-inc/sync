@@ -764,6 +764,24 @@ func TestAProtectedKeyColumnIsRefusedBeforeAnythingIsWritten(t *testing.T) {
 	}
 }
 
+// A "$" means something else to the filter the stream is read through: such a
+// table was copied, and no change to it arrived after that.
+func TestATableWithADollarInItsNameIsFollowed(t *testing.T) {
+	p := newPair(t, ledger, ledgerValidator)
+	name := p.table + "$2026"
+	p.exec(t, "RENAME TABLE "+p.table+" TO "+name)
+	t.Cleanup(func() { _, _ = p.source.Exec("DROP TABLE IF EXISTS " + name) })
+	p.table = name
+	p.cfg.Mappings[0].Tables[0].SourceTable = name
+
+	p.insert(t, "2026-01-01", 1, 5)
+	p.keepRunning(t)
+	p.eventuallyMatches(t)
+	p.insert(t, "2026-01-02", 6, 5)
+	p.settle(t, "Id <= 7")
+	p.eventuallyMatches(t)
+}
+
 func TestATargetThatIsNotReadyIsRefused(t *testing.T) {
 	t.Run("no collection", func(t *testing.T) {
 		p := newPair(t, ledger, nil)

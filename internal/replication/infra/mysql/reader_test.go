@@ -3,6 +3,8 @@ package mysql
 import (
 	"context"
 	"errors"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -46,6 +48,41 @@ func TestOneStreamCoversEveryMappedDatabase(t *testing.T) {
 	for _, want := range []string{`shop\.orders`, `ledger\.entries`, `audit\.trail`} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("include list %v is missing %s", includes, want)
+		}
+	}
+}
+
+// A name may hold what means something else in a pattern. Read as one,
+// "orders$2026" matched no table: its rows were copied, and no change to them
+// arrived after that.
+func TestANameIsNotReadAsAPattern(t *testing.T) {
+	r := readerFor([]config.DatabaseMapping{
+		{SourceDatabase: "shop+jp", Tables: []config.TableMapping{{SourceTable: "orders$2026"}, {SourceTable: "a(b"}}},
+		{SourceDatabase: "ledger$"},
+	}, "u:p@tcp(h:3306)/shop")
+	includes, err := r.includeTables()
+	if err != nil {
+		t.Fatalf("includeTables: %v", err)
+	}
+	alone, err := readerFor(nil, "u:p@tcp(h:3306)/audit$").includeTables()
+	if err != nil {
+		t.Fatalf("includeTables: %v", err)
+	}
+	includes = append(includes, alone...)
+
+	for table, want := range map[string]bool{
+		"shop+jp.orders$2026": true, "shop+jp.a(b": true, "ledger$.entries": true, "audit$.trail": true,
+		"shop+jp.orders": false, "shopjp.orders$2026": false,
+	} {
+		taken := slices.ContainsFunc(includes, func(pattern string) bool {
+			matched, err := regexp.MatchString(pattern, table)
+			if err != nil {
+				t.Errorf("%q is no pattern: %v", pattern, err)
+			}
+			return matched
+		})
+		if taken != want {
+			t.Errorf("%s is read: %v, want %v (by %q)", table, taken, want, includes)
 		}
 	}
 }

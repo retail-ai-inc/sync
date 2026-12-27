@@ -11,6 +11,7 @@ import (
 
 	"github.com/sirupsen/logrus"
 
+	"github.com/retail-ai-inc/sync/internal/platform/resilience"
 	"github.com/retail-ai-inc/sync/internal/replication/domain"
 	"github.com/retail-ai-inc/sync/internal/replication/infra/checkpoint"
 	"github.com/retail-ai-inc/sync/internal/replication/infra/mysql"
@@ -72,13 +73,23 @@ func (r *run) why(err error) error {
 // one that has lost transactions, before the task stops over it.
 const sourceCheckEvery = time.Minute
 
-func (r *run) watchSource(ctx context.Context, source *sql.DB, log logrus.FieldLogger) {
-	ticker := time.NewTicker(sourceCheckEvery)
+// watchSource ends the run over what it finds, a panic included: on a goroutine
+// of its own, one would end the process and every other task with it.
+func (r *run) watchSource(ctx context.Context, source *sql.DB, log logrus.FieldLogger, every time.Duration) {
+	if err := resilience.Guard(func() error { return r.sourceFails(ctx, source, log, every) }); err != nil {
+		r.end(err)
+	}
+}
+
+// sourceFails waits until there is a reason to stop reading the source, and
+// returns nil when the run ends before that.
+func (r *run) sourceFails(ctx context.Context, source *sql.DB, log logrus.FieldLogger, every time.Duration) error {
+	ticker := time.NewTicker(every)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
-			return
+			return nil
 		case <-ticker.C:
 		}
 		err := mysql.CheckLogging(ctx, source)
@@ -89,8 +100,7 @@ func (r *run) watchSource(ctx context.Context, source *sql.DB, log logrus.FieldL
 			}
 		}
 		if domain.IsUnrecoverable(err) {
-			r.end(err)
-			return
+			return err
 		}
 		if err != nil && ctx.Err() == nil {
 			log.Debugf("%s Could not check the source: %v", logTag, err)

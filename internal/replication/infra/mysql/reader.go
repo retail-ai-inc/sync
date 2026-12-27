@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -20,6 +21,7 @@ import (
 	"github.com/retail-ai-inc/sync/internal/platform/config"
 	"github.com/retail-ai-inc/sync/internal/platform/dsn"
 	"github.com/retail-ai-inc/sync/internal/platform/metrics"
+	"github.com/retail-ai-inc/sync/internal/platform/resilience"
 	"github.com/retail-ai-inc/sync/internal/replication/domain"
 	"github.com/retail-ai-inc/sync/internal/replication/infra/checkpoint"
 )
@@ -176,27 +178,32 @@ func (r *Reader) Open(ctx context.Context, from domain.Position) error {
 		// out is deliberately not closed here: the stream ends by way of fail, and
 		// closing out raced with canal.Close's final OnPosSynced — a send on a closed
 		// channel takes the process down.
-		switch {
-		case from.IsZero():
-			// Nothing recorded: the caller has made its copy and has no coordinates, so
-			// start where the log is now.
-			r.fail <- c.Run()
-		case stored.gtidSet() != nil:
-			// Preferred: the transactions themselves, which survive a failover to
-			// another server.
-			r.lastGTID = stored.GTID
-			r.fail <- c.StartFromGTID(stored.gtidSet())
-		default:
-			// File and offset name a place on one server and nowhere else, so a source
-			// that keeps GTIDs and a position that does not is a task that will not
-			// survive its next failover.
-			r.Logger.Warnf("[MySQL] Resuming from a file and offset rather than a " +
-				"GTID. That position names a place on this server and nowhere else, " +
-				"so a failover leaves it pointing at nothing and this shard has to be " +
-				"copied again. It cannot be repaired from here: a stream that did not " +
-				"start by GTID reports none, so the position stays this way.")
-			r.fail <- c.RunFrom(stored.position())
-		}
+		//
+		// So does a panic, and canal turns every change into an event on this
+		// goroutine: a row that made one of them panic ended all the other tasks too.
+		r.fail <- resilience.Guard(func() error {
+			switch {
+			case from.IsZero():
+				// Nothing recorded: the caller has made its copy and has no coordinates, so
+				// start where the log is now.
+				return c.Run()
+			case stored.gtidSet() != nil:
+				// Preferred: the transactions themselves, which survive a failover to
+				// another server.
+				r.lastGTID = stored.GTID
+				return c.StartFromGTID(stored.gtidSet())
+			default:
+				// File and offset name a place on one server and nowhere else, so a source
+				// that keeps GTIDs and a position that does not is a task that will not
+				// survive its next failover.
+				r.Logger.Warnf("[MySQL] Resuming from a file and offset rather than a " +
+					"GTID. That position names a place on this server and nowhere else, " +
+					"so a failover leaves it pointing at nothing and this shard has to be " +
+					"copied again. It cannot be repaired from here: a stream that did not " +
+					"start by GTID reports none, so the position stays this way.")
+				return c.RunFrom(stored.position())
+			}
+		})
 	}()
 
 	return nil
@@ -309,6 +316,10 @@ func (r *Reader) canalConfig(ctx context.Context) (*canal.Config, error) {
 
 // includeTables lists the tables the stream carries, across every mapped
 // database.
+//
+// As patterns, which is what canal takes. A name may hold characters that mean
+// something else in one, a "$" above all, and written as it is its pattern
+// matched no table: the rows were copied and no later change to them arrived.
 func (r *Reader) includeTables() ([]string, error) {
 	var includes []string
 	seen := map[string]bool{}
@@ -327,11 +338,11 @@ func (r *Reader) includeTables() ([]string, error) {
 		if len(mapping.Tables) == 0 {
 			// Nothing listed for this database, so replicate all of it, including tables
 			// created after the task started.
-			add(&includes, seen, fmt.Sprintf("%s\\..*", db))
+			add(&includes, seen, fmt.Sprintf("%s\\..*", regexp.QuoteMeta(db)))
 			continue
 		}
 		for _, table := range mapping.Tables {
-			add(&includes, seen, fmt.Sprintf("%s\\.%s", db, table.SourceTable))
+			add(&includes, seen, regexp.QuoteMeta(db+"."+table.SourceTable))
 		}
 	}
 
@@ -340,7 +351,7 @@ func (r *Reader) includeTables() ([]string, error) {
 			return nil, domain.Unrecoverable(
 				"the task maps nothing and its connection string names no database")
 		}
-		add(&includes, seen, fmt.Sprintf("%s\\..*", fallback))
+		add(&includes, seen, fmt.Sprintf("%s\\..*", regexp.QuoteMeta(fallback)))
 	}
 	return includes, nil
 }
