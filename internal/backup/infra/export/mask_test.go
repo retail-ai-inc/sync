@@ -96,11 +96,29 @@ func TestTheLogHoldsNoPasswordOrTokenThatIsNotTheJobsEither(t *testing.T) {
 	}
 }
 
+// To look through the rest of a line again for every secret in it takes minutes
+// when the line has a few megabytes.
 func TestAVeryLongLineIsMaskedInGoodTime(t *testing.T) {
-	started := time.Now()
-	(masker{}).mask(strings.Repeat("http://h:80 token=a (using password: NO) ", 50_000))
-	if took := time.Since(started); took > 20*time.Second {
-		t.Errorf("2 MB in one line took %v", took)
+	took := func(text string) time.Duration {
+		started := time.Now()
+		(masker{}).mask(text)
+		return time.Since(started)
+	}
+	for _, part := range []string{"x://h:80 ", "token=a ", "password: NO) "} {
+		lines := strings.Repeat(strings.Repeat(part, 200)+"\n", 32)
+		line := strings.ReplaceAll(lines, "\n", " ")
+		// Compared with the same in lines, because the race detector makes both a
+		// lot slower, and tried more than once, because the computer can be busy.
+		var one, several time.Duration
+		for try := 0; try < 5; try++ {
+			if one, several = took(line), took(lines); one < 5*several {
+				break
+			}
+		}
+		t.Logf("%q: %v in one line, %v in several", part, one, several)
+		if one >= 5*several {
+			t.Errorf("%d KB of %q took %v in one line and %v in several", len(line)>>10, part, one, several)
+		}
 	}
 }
 
