@@ -161,6 +161,7 @@ func (s *Syncer) Start(ctx context.Context) error {
 			Logger:         s.logger,
 			Labels:         labels,
 			Fence:          run.mine,
+			Name:           rowOf,
 		}},
 		Snapshotter: snapshotter,
 		Checkpoints: store,

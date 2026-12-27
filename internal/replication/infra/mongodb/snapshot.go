@@ -141,7 +141,7 @@ func (s *MongoDBSyncer) insertBatch(ctx context.Context, targetColl *mongo.Colle
 		fmt.Sprintf("insert %d documents into %s.%s", len(docs), targetDB, targetColl.Name()),
 		func() error {
 			_, err := targetColl.InsertMany(ctx, docs, options.InsertMany().SetOrdered(false))
-			return err
+			return WithoutValues(err, nil, nil)
 		})
 }
 
@@ -196,7 +196,7 @@ func (s *MongoDBSyncer) copyBatch(ctx context.Context, targetColl *mongo.Collect
 		fmt.Sprintf("copy %d documents to %s.%s", len(models), targetDB, targetColl.Name()),
 		func() error {
 			_, err := targetColl.BulkWrite(ctx, models, options.BulkWrite().SetOrdered(false))
-			return err
+			return WithoutValues(err, nil, nil)
 		})
 	if err != nil {
 		return 0, fmt.Errorf("copy batch to %s.%s: %w", targetDB, targetColl.Name(), err)

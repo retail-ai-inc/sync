@@ -183,6 +183,27 @@ func TestARepairOfSomethingTheSourceHasLostRemovesIt(t *testing.T) {
 	}
 }
 
+// A repair ends in the log, and the server explains a refusal with the value.
+func TestARefusedRepairIsReportedWithoutTheValue(t *testing.T) {
+	source, target := mongoCollections(t)
+	ctx := context.Background()
+	if _, err := target.Indexes().CreateOne(ctx, mongo.IndexModel{
+		Keys: bson.D{{Key: "value", Value: 1}}, Options: options.Index().SetUnique(true)}); err != nil {
+		t.Fatal(err)
+	}
+	insert(t, source, 1, "taken-private")
+	insert(t, target, 2, "taken-private")
+
+	_, err := (&MongoRepairer{Source: source, Target: target}).Repair(ctx,
+		[]Difference{{Key: mustKey(t, 1), Kind: Missing}})
+	if !mongo.IsDuplicateKeyError(err) {
+		t.Fatalf("Repair = %v, want the duplicate key", err)
+	}
+	if text := err.Error(); strings.Contains(text, "taken-private") || !strings.Contains(text, "index: value_1") {
+		t.Errorf("err = %v, want the index named and not the value", err)
+	}
+}
+
 func mongoKeyOf(id int) (string, error) {
 	raw, err := bson.Marshal(bson.D{{Key: "_id", Value: id}})
 	if err != nil {

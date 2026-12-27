@@ -11,6 +11,8 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
+
+	"github.com/retail-ai-inc/sync/internal/replication/infra/mongodb"
 )
 
 // MongoEnd streams and looks up documents of one collection.
@@ -284,7 +286,7 @@ func (r *MongoRepairer) Repair(ctx context.Context, differences []Difference) (i
 
 		if d.Kind == Extra {
 			if _, err := r.Target.DeleteOne(ctx, bson.M{"_id": id}); err != nil {
-				return fixed, fmt.Errorf("repair %s %s: %w", d.Kind, d.Key, err)
+				return fixed, fmt.Errorf("repair %s %s: %w", d.Kind, d.Key, mongodb.WithoutValues(err, nil, nil))
 			}
 			fixed++
 			continue
@@ -296,7 +298,7 @@ func (r *MongoRepairer) Repair(ctx context.Context, differences []Difference) (i
 			// The source has lost the document since the comparison, so the
 			// target should not have it either.
 			if _, err := r.Target.DeleteOne(ctx, bson.M{"_id": id}); err != nil {
-				return fixed, fmt.Errorf("repair %s %s: %w", d.Kind, d.Key, err)
+				return fixed, fmt.Errorf("repair %s %s: %w", d.Kind, d.Key, mongodb.WithoutValues(err, nil, nil))
 			}
 			fixed++
 			continue
@@ -310,7 +312,7 @@ func (r *MongoRepairer) Repair(ctx context.Context, differences []Difference) (i
 		}
 		if _, err := r.Target.ReplaceOne(ctx, bson.M{"_id": id}, replacement,
 			options.Replace().SetUpsert(true)); err != nil {
-			return fixed, fmt.Errorf("repair %s %s: %w", d.Kind, d.Key, err)
+			return fixed, fmt.Errorf("repair %s %s: %w", d.Kind, d.Key, mongodb.WithoutValues(err, nil, nil))
 		}
 		fixed++
 	}

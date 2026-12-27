@@ -680,6 +680,71 @@ func TestARowTheValidatorRefusesStopsTheTask(t *testing.T) {
 	})
 }
 
+// What stopped a task is in the log, and a server explains a refusal with the
+// values it was sent. The row they are from is named instead.
+func TestARefusedRowIsReportedWithoutItsValues(t *testing.T) {
+	const private = "account-of-somebody"
+	for name, refused := range map[string]struct {
+		validator interface{}
+		taken     bool
+		want      []string
+	}{
+		"by the validator": {want: []string{"AccountId", "maxLength"}, validator: bson.M{"$jsonSchema": bson.M{
+			"properties": bson.M{"AccountId": bson.M{"bsonType": "string", "maxLength": 10}}}}},
+		"by a unique index": {want: []string{"E11000", "index: AccountId_1"}, taken: true},
+	} {
+		for _, path := range []string{"copy", "stream"} {
+			t.Run(path+"/"+name, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(context.Background(), converges)
+				defer cancel()
+				p := newPair(t, ledger, refused.validator)
+				if refused.taken {
+					if _, err := p.collection.Indexes().CreateOne(ctx, mongo.IndexModel{
+						Keys: bson.D{{Key: "AccountId", Value: 1}}, Options: options.Index().SetUnique(true)}); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := p.collection.InsertOne(ctx, bson.M{"Id": int64(999), "AccountId": private}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				p.insert(t, "2026-01-01", 1, 3)
+				change := func() { p.exec(t, "UPDATE "+p.table+" SET AccountId = ? WHERE Id = 2", private) }
+				if path == "copy" {
+					change()
+				}
+
+				said, stopped := &lines{}, make(chan error, 1)
+				logger := logrus.New()
+				logger.SetOutput(said)
+				logger.SetLevel(logrus.DebugLevel)
+				go func() { stopped <- NewSyncer(p.cfg, logger).Start(ctx) }()
+				if path == "stream" {
+					harness.Eventually(t, converges, func() error {
+						if n, err := p.collection.CountDocuments(ctx, bson.M{"Id": bson.M{"$lte": 3}}); n != 3 {
+							return fmt.Errorf("%d of 3 rows were copied (%v)", n, err)
+						}
+						return nil
+					})
+					change()
+				}
+
+				err := <-stopped
+				if !domain.IsUnrecoverable(err) {
+					t.Fatalf("err = %v, want the task stopped for good", err)
+				}
+				if strings.Contains(err.Error(), private) || said.has(private) {
+					t.Errorf("the value is in the error or the log: %v", err)
+				}
+				for _, want := range append(refused.want, p.table+" with Id=2") {
+					if !strings.Contains(err.Error(), want) {
+						t.Errorf("err = %v, want it to name %q", err, want)
+					}
+				}
+			})
+		}
+	}
+}
+
 func TestATargetThatIsNotReadyIsRefused(t *testing.T) {
 	t.Run("no collection", func(t *testing.T) {
 		p := newPair(t, ledger, nil)

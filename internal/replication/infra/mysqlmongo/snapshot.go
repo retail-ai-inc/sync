@@ -23,6 +23,7 @@ import (
 	"github.com/retail-ai-inc/sync/internal/platform/metrics"
 	"github.com/retail-ai-inc/sync/internal/replication/app/pipeline"
 	"github.com/retail-ai-inc/sync/internal/replication/domain"
+	"github.com/retail-ai-inc/sync/internal/replication/infra/mongodb"
 	"github.com/retail-ai-inc/sync/internal/replication/infra/mysql"
 )
 
@@ -280,6 +281,7 @@ func (s *Snapshotter) write(ctx context.Context, table sourceTable, rows [][]int
 	ns := domain.Namespace{DB: table.table.Schema, Object: table.table.Name}
 	documents := make([]interface{}, 0, len(rows))
 	upserts := make([]mongo.WriteModel, 0, len(rows))
+	events := make([]*domain.Event, 0, len(rows))
 	for _, row := range rows {
 		event, err := table.shape.replace(ns, domain.OpInsert, row)
 		if err != nil {
@@ -288,6 +290,7 @@ func (s *Snapshotter) write(ctx context.Context, table sourceTable, rows [][]int
 		model := event.Payload.(*mongo.ReplaceOneModel)
 		documents = append(documents, model.Replacement)
 		upserts = append(upserts, model)
+		events = append(events, event)
 	}
 
 	var err error
@@ -295,11 +298,12 @@ func (s *Snapshotter) write(ctx context.Context, table sourceTable, rows [][]int
 		collection := s.Target.Collection(table.target,
 			options.Collection().SetWriteConcern(writeconcern.Majority()))
 		_, err = collection.InsertMany(ctx, documents, options.InsertMany().SetOrdered(false))
+		err = mongodb.WithoutValues(err, events, rowOf)
 		s.overwriting = mongo.IsDuplicateKeyError(err)
 	}
 	if s.overwriting {
 		var created int64
-		created, err = s.overwrite(ctx, table.target, upserts)
+		created, err = s.overwrite(ctx, table.target, upserts, events)
 		s.overwriting = err != nil || created < int64(len(rows))
 	}
 	if err != nil {
@@ -320,7 +324,9 @@ const overwriteRows = 1000
 //
 // In transactions, for speed and not for atomicity: a transaction is logged and
 // acknowledged once, and separate upserts once each.
-func (s *Snapshotter) overwrite(ctx context.Context, target string, upserts []mongo.WriteModel) (int64, error) {
+func (s *Snapshotter) overwrite(ctx context.Context, target string, upserts []mongo.WriteModel,
+	events []*domain.Event) (int64, error) {
+
 	session, err := s.Target.Client().StartSession()
 	if err != nil {
 		return 0, fmt.Errorf("start a session: %w", err)
@@ -328,6 +334,7 @@ func (s *Snapshotter) overwrite(ctx context.Context, target string, upserts []mo
 	defer session.EndSession(ctx)
 
 	var created int64
+	done := 0
 	for chunk := range slices.Chunk(upserts, overwriteRows) {
 		result, err := session.WithTransaction(ctx, func(sc context.Context) (interface{}, error) {
 			if err := s.fence(sc); err != nil {
@@ -336,9 +343,10 @@ func (s *Snapshotter) overwrite(ctx context.Context, target string, upserts []mo
 			return s.Target.Collection(target).BulkWrite(sc, chunk, options.BulkWrite().SetOrdered(false))
 		}, options.Transaction().SetWriteConcern(writeconcern.Majority()))
 		if err != nil {
-			return created, err
+			return created, mongodb.WithoutValues(err, events[done:], rowOf)
 		}
 		created += result.(*mongo.BulkWriteResult).UpsertedCount
+		done += len(chunk)
 	}
 	return created, nil
 }

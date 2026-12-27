@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-mysql-org/go-mysql/canal"
 	"github.com/sirupsen/logrus"
@@ -133,5 +134,30 @@ func TestANewDescriptionOfATableReplacesTheOldShape(t *testing.T) {
 	doc := events[0].Payload.(*mongo.ReplaceOneModel).Replacement.(bson.D)
 	if last := doc[len(doc)-1]; last.Key != "Memo" || last.Value != "hello" {
 		t.Errorf("last field = %v, want the added column", last)
+	}
+}
+
+// A refused write is told without its values, so this is how the row is found.
+func TestAWriteIsNamedByTheKeyOfItsRow(t *testing.T) {
+	r := rendererTo(&bytes.Buffer{}, false)
+	r.Mappings[0].Tables[0].TargetTable = "elsewhere"
+	written := renderRows(t, r, canal.InsertAction, line(42, "2026-01-01"))
+	removed := renderRows(t, r, canal.DeleteAction, line(43, "2026-01-01"))
+	for want, event := range map[string]*domain.Event{
+		"the row of shop.LedgerLines with Id=42": written[0],
+		"the row of shop.LedgerLines with Id=43": removed[0],
+	} {
+		if got := rowOf(event); got != want {
+			t.Errorf("rowOf = %q, want %q", got, want)
+		}
+	}
+
+	at := time.Date(2026, 1, 2, 3, 4, 5, 60000000, time.UTC)
+	key := bson.D{{Key: "Code", Value: "a b"}, {Key: "Day", Value: at.Truncate(24 * time.Hour)}, {Key: "At", Value: at}}
+	event := &domain.Event{NS: domain.Namespace{DB: "shop", Object: "orders"},
+		Payload: mongo.NewReplaceOneModel().SetFilter(key)}
+	const want = "the row of shop.orders with Code=a b, Day=2026-01-02, At=2026-01-02 03:04:05.06"
+	if got := rowOf(event); got != want {
+		t.Errorf("rowOf = %q, want %q", got, want)
 	}
 }

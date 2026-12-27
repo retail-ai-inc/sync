@@ -57,6 +57,11 @@ type Applier struct {
 	// the writes. Nil asks nothing.
 	Fence func(ctx context.Context) error
 
+	// Name says which row or document a change is about, for the error when the
+	// target refuses it: what the target itself says of it is not passed on, see
+	// WithoutValues. Nil names the collection alone.
+	Name func(event *domain.Event) string
+
 	// bulk remembers whether the target has the cross-collection bulkWrite
 	// command, so a target without it is discovered once rather than per batch.
 	bulk clientBulkSupport
@@ -244,7 +249,7 @@ func (a *Applier) writeRun(ctx context.Context, run []*domain.Event) (roundTrips
 		a.bulk.unsupported.Store(true)
 		if a.Logger != nil {
 			a.Logger.Warnf("[MongoDB] The target has no bulkWrite command, so each "+
-				"collection in a batch takes its own request: %v", err)
+				"collection in a batch takes its own request: %v", WithoutValues(err, nil, nil))
 		}
 	}
 
@@ -258,16 +263,19 @@ func (a *Applier) writeRun(ctx context.Context, run []*domain.Event) (roundTrips
 		result, err := collection.BulkWrite(ctx, group.models, options.BulkWrite().SetOrdered(true))
 		if err != nil {
 			return roundTrips, landed, fmt.Errorf("write %d changes to %s.%s: %w",
-				len(group.models), a.TargetDatabase, target, err)
+				len(group.models), a.TargetDatabase, target, WithoutValues(err, group.events, a.Name))
 		}
 		landed += result.MatchedCount + result.UpsertedCount
 	}
 	return roundTrips, landed, nil
 }
 
+// collectionGroup is a stretch of changes to one collection. models[i] was made
+// from events[i].
 type collectionGroup struct {
 	collection string
 	models     []mongo.WriteModel
+	events     []*domain.Event
 }
 
 // groupByCollection splits a run into consecutive stretches of one collection,
@@ -286,7 +294,9 @@ func groupByCollection(run []*domain.Event) []collectionGroup {
 		if len(groups) == 0 || groups[len(groups)-1].collection != event.NS.Object {
 			groups = append(groups, collectionGroup{collection: event.NS.Object})
 		}
-		groups[len(groups)-1].models = append(groups[len(groups)-1].models, model)
+		last := &groups[len(groups)-1]
+		last.models = append(last.models, model)
+		last.events = append(last.events, event)
 	}
 	return groups
 }
