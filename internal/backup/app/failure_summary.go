@@ -32,6 +32,7 @@ var failedSteps = []phrase{
 var failureCauses = []phrase{
 	{"no table was selected", "no table was selected"},
 	{"unsupported database type", "the database type is not supported"},
+	{"it has to be host:port", "the address is not host:port"},
 	{"open backup credentials", "the credentials could not be read"},
 	{"access denied", "access denied"},
 	{"accessdenied", "access denied"},

@@ -1,6 +1,7 @@
 package export
 
 import (
+	"context"
 	"regexp"
 	"strings"
 	"testing"
@@ -277,24 +278,70 @@ func TestParseMySQLConnectionURL(t *testing.T) {
 		{"a go-sql-driver DSN", "root:secret@tcp(db:3306)/orders", "db", "3306"},
 		{"credentials and no port", "root:secret@db.example.com", "db.example.com", "3306"},
 		{"a scheme and no credentials", "mysql://db.example.com:3307", "db.example.com", "3307"},
+		// The host is on the command line and in the log.
+		{"an @ in the password", "mysql://u:hun@ter2@db:3307/orders", "db", "3307"},
+		{"a slash and an @ in it", "u:hun/te@r2@tcp(db:3307)/orders", "db", "3307"},
+		{"an @ and then a slash in it", "u:hun@te: r/%w&2@db:3307/orders?tls=true", "db", "3307"},
+		{"a number and a slash in it", "u:12/ter2@db:3307", "db", "3307"},
+		{"options without a path", "db:3307?password=hunter2", "db", "3307"},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			host, port := parseMySQLConnectionURL(tt.url)
-			if host != tt.host || port != tt.port {
-				t.Errorf("parseMySQLConnectionURL(%q) = %q/%q, want %q/%q",
-					tt.url, host, port, tt.host, tt.port)
+			host, port, err := parseMySQLConnectionURL(tt.url)
+			if err != nil || host != tt.host || port != tt.port {
+				t.Errorf("parseMySQLConnectionURL(%q) = %q/%q (%v), want %q/%q",
+					tt.url, host, port, err, tt.host, tt.port)
 			}
 		})
 	}
 }
 
-func TestBuildMySQLConnectionString(t *testing.T) {
-	host, port, user, pass := buildMySQLConnectionString("db.example.com:3307", "root", "secret")
+// In each of these a part of a password could be taken for the host or the port.
+func TestAMySQLAddressThatCannotBeReadDoesNotReachTheCommandLine(t *testing.T) {
+	for _, address := range []string{
+		"mysql://u:hun@ter2/a?b=c@db:3307/orders", "u:hun@ter2?b=c@db:3307", "db:3307/orders?password=hun@ter2",
+		"u:pw@db:3307/orders?password=hun@ter2", "u:pw@tcp(db:3307)/orders?password=hun@ter2", "u:hunter2",
+		"db:3307/a/orders?password=hun@ter2", "u:pw@unix(/tmp/my.sock)/orders?password=hun@ter2",
+		"[::1]:3307/orders?password=hun@ter2", "u:123)hunter2",
+	} {
+		t.Run(address, func(t *testing.T) {
+			binDir := stubPATH(t)
+			for _, name := range []string{"mysqldump", "mysql", "python3"} {
+				stubBin(t, binDir, name, "echo a", 0)
+			}
+			e := newExecutor()
+			for name, run := range map[string]func(cfg ExecutorBackupConfig) error{
+				"one table": func(cfg ExecutorBackupConfig) error {
+					return e.executeExternalMySQLBackupSimple(context.Background(), address, "app", "orders", t.TempDir(), cfg)
+				},
+				"several": func(cfg ExecutorBackupConfig) error {
+					return e.exportMySQLMergedTables(context.Background(), address, "app", []string{"orders", "users"}, t.TempDir(), cfg)
+				},
+				"a pattern": func(cfg ExecutorBackupConfig) error {
+					cfg.Database.URL = address
+					_, err := e.getMySQLTables(context.Background(), &cfg, "orders.*")
+					return err
+				},
+			} {
+				for _, format := range []string{"sql", "csv"} {
+					err := run(mysqlBackupConfig(format, "", "gs://bucket/path"))
+					if err == nil || !strings.HasSuffix(err.Error(), "it has to be host:port") {
+						t.Errorf("%s as %s: err = %v, want one that says what the address has to be", name, format, err)
+					}
+				}
+			}
+			stubWasNotInvoked(t, binDir, "mysqldump")
+			stubWasNotInvoked(t, binDir, "mysql")
+		})
+	}
+}
 
-	if host != "db.example.com" || port != "3307" {
-		t.Errorf("host/port = %q/%q", host, port)
+func TestBuildMySQLConnectionString(t *testing.T) {
+	host, port, user, pass, err := buildMySQLConnectionString("db.example.com:3307", "root", "secret")
+
+	if err != nil || host != "db.example.com" || port != "3307" {
+		t.Errorf("host/port = %q/%q (%v)", host, port, err)
 	}
 	// Credentials are passed through, not parsed out of the URL.
 	if user != "root" || pass != "secret" {

@@ -14,8 +14,8 @@ type masker struct{ replacer *strings.Replacer }
 
 func newMasker(config ExecutorBackupConfig) masker {
 	forms := map[string]bool{}
-	for _, value := range append(passwordsIn(config.Database.URL),
-		config.Database.Password, config.Destination.ServiceAccount) {
+	for _, value := range []string{passwordIn(config.Database.URL),
+		config.Database.Password, config.Destination.ServiceAccount} {
 		if value == "" {
 			continue
 		}
@@ -58,53 +58,129 @@ func (m masker) mask(text string) string {
 	if m.replacer != nil {
 		text = m.replacer.Replace(text)
 	}
-	text = inAddress.ReplaceAllString(text, "${1}***@")
-	text = bearer.ReplaceAllString(text, "${1}***")
-	return named.ReplaceAllStringFunc(text, func(found string) string {
-		name := named.FindStringSubmatch(found)[1]
-		switch strings.TrimRight(strings.TrimPrefix(found, name), ").,") {
-		case "YES", "NO":
-			// "Access denied for user (using password: NO)" is the reason itself.
-			return found
+	var masked strings.Builder
+	for text != "" {
+		line := upTo(text, "\r\n")
+		maskLine(&masked, line)
+		if text = text[len(line):]; text != "" {
+			masked.WriteByte(text[0])
+			text = text[1:]
 		}
-		return name + "***"
-	})
+	}
+	return masked.String()
 }
 
-// Each goes on until the next space, wherever the password in it seems to end:
-// one that was not escaped can hold any of what would end it.
-var (
-	inAddress = regexp.MustCompile(`(://[^\s/:@]*:)\S*@`)
-	bearer    = regexp.MustCompile(`(?i)(\bbearer\s+)\S{16,}`)
-	named     = regexp.MustCompile(`(?i)((?:password|passwd|passphrase|pwd|secret|token|` +
-		`(?:api|access|private)[_-]?key)[\\"']*[ \t]*[=:][ \t]*)` +
-		`(?:"(?:[^"\\]|\\.)*"|'[^']*'|[^\s&]+)`)
-)
+func maskLine(masked *strings.Builder, line string) {
+	host := lastHost(line)
+	rest := line
+	for {
+		at := announced.FindStringSubmatchIndex(rest)
+		if at == nil {
+			masked.WriteString(rest)
+			return
+		}
+		masked.WriteString(rest[:at[1]])
+		rest = rest[at[1]:]
 
-// passwordsIn reads what may be the password out of an address by hand, because
-// one that does not parse is the one a command complains about. It ends at the
-// last @ before the path, or, holding a slash that was not escaped, at the last
-// there is.
-func passwordsIn(address string) []string {
-	_, rest, found := strings.Cut(address, "://")
-	if !found {
-		rest = address
-	}
-	user, rest, _ := strings.Cut(rest, ":")
-	if strings.ContainsAny(user, "@/?") {
-		return nil // no password: the colon is one further on
-	}
-	beforePath := rest
-	if at := strings.IndexAny(rest, "/?"); at >= 0 {
-		beforePath = rest[:at]
-	}
-	var passwords []string
-	for _, part := range []string{beforePath, rest} {
-		if at := strings.LastIndex(part, "@"); at >= 0 {
-			passwords = append(passwords, part[:at])
+		kind := inAddress
+		for at[2*kind] < 0 {
+			kind++
+		}
+		secret := 0
+		if kind != inAddress {
+			secret = secretLength(kind, rest)
+		} else if !strings.HasPrefix(rest, "***@") {
+			// Up to the last host of the line. When there is one further on, an address
+			// without a password loses all that is between them, which is better than to
+			// take a password that begins with digits for a port.
+			secret = host - (len(line) - len(rest))
+		}
+		if secret > 0 {
+			masked.WriteString("***")
+			rest = rest[secret:]
 		}
 	}
-	return passwords
+}
+
+// lastHost is where the last @ stands that can have an address's host after it,
+// or -1. In MySQL's 'user'@'host' a quotation mark follows.
+func lastHost(line string) int {
+	for i := len(line) - 1; i >= 0; i-- {
+		if line[i] == '@' && !strings.HasPrefix(line[i+1:], "'") {
+			return i
+		}
+	}
+	return -1
+}
+
+// The groups of announced, by where the secret after them stands.
+const (
+	inAddress = iota + 1
+	inQuery
+	inLine
+	inWord
+)
+
+const (
+	named = `(?:password|passwd|passphrase|pwd|secret|(?:api|access|private)[_-]?key)`
+	is    = `[\\"']*[ \t]*[=:][ \t]*`
+)
+
+var (
+	// announced finds what stands before a secret.
+	announced = regexp.MustCompile(`(?im)(://[^\s/:@]*:)` +
+		`|([?&][\w.%-]*(?:` + named + `|token)=)` +
+		`|((?:` + named + `|authorization)` + is + `|--password[ \t]+)` +
+		`|(token` + is + `(?:bearer[ \t]+)?|\bbearer[ \t]+(?:tokens?(?:[ \t=:]+|$))?)`)
+
+	// closed is a secret whose end is known: one in quotes that nothing follows
+	// directly, or one that has been masked already.
+	closed = regexp.MustCompile(`^("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\*{3})(?:[\s,;:)}\]&]|$)`)
+)
+
+// secretLength is how much of what follows an announcement is the secret. Where
+// nothing tells, it is the rest of the line: a password can hold spaces, and
+// anything else that would seem to end it.
+func secretLength(kind int, line string) int {
+	if whole := closed.FindStringSubmatchIndex(line); whole != nil {
+		return whole[3]
+	}
+	quoted := strings.TrimLeft(line, `\`)
+	switch {
+	case strings.HasPrefix(quoted, `"`), strings.HasPrefix(quoted, "'"):
+		// In quotes, and where they end does not tell.
+		return len(line)
+	case kind != inLine:
+		return len(upTo(line, " \t&"))
+	case strings.HasPrefix(line, "YES)"), strings.HasPrefix(line, "NO)"):
+		// "Access denied for user (using password: NO)" is the reason itself.
+		return 0
+	}
+	return len(line)
+}
+
+// upTo is a text up to the first of some characters.
+func upTo(text, characters string) string {
+	if at := strings.IndexAny(text, characters); at >= 0 {
+		return text[:at]
+	}
+	return text
+}
+
+// passwordIn reads the password out of an address by hand, because one that does
+// not parse is the one a command complains about. It ends at the last @: an
+// address with one after its host is not used, see dsn.go.
+func passwordIn(address string) string {
+	if scheme, rest, found := strings.Cut(address, "://"); found && !strings.Contains(scheme, ":") {
+		address = rest
+	}
+	user, rest, _ := strings.Cut(address, ":")
+	at := strings.Index(rest, "@")
+	if at < 0 || strings.ContainsAny(user, "/?") {
+		return "" // no password: the colon is one further on
+	}
+	servers := withoutTextOptions(rest[at:])
+	return rest[:at] + servers[:strings.LastIndex(servers, "@")]
 }
 
 // Masked is a text about this run without the credentials of its job.

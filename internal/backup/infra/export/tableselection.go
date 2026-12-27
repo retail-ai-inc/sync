@@ -96,7 +96,11 @@ func (e *BackupExecutor) ExpandAndGroupTables(ctx context.Context, config *Execu
 
 func (e *BackupExecutor) getMongoDBCollections(ctx context.Context, config *ExecutorBackupConfig, pattern string) ([]string, error) {
 
-	connStr := buildMongoDBConnectionString(config.Database.URL, config.Database.Username, config.Database.Password)
+	connStr, err := mongoDriverURI(buildMongoDBConnectionString(
+		config.Database.URL, config.Database.Username, config.Database.Password))
+	if err != nil {
+		return nil, err
+	}
 
 	// Connect to MongoDB
 	client, err := mongo.Connect(options.Client().ApplyURI(connStr))

@@ -33,6 +33,7 @@ func TestOnlyTheTailIsKept(t *testing.T) {
 	var complained complaint
 	_, _ = complained.Write([]byte(strings.Repeat("a", stderrTailBytes)))
 	_, _ = complained.Write([]byte(strings.Repeat("b", stderrTailBytes)))
+	complained.end()
 
 	kept := complained.String()
 	if len(kept) > stderrTailBytes {
@@ -115,27 +116,47 @@ func TestWhatIsKeptIsMaskedBeforeItIsCut(t *testing.T) {
 	}
 }
 
-// A line that does not end is not held back for as long as the command runs, and
-// letting it go in pieces cuts no password in two either.
-func TestALineThatDoesNotEndIsPassedOnWithoutThePassword(t *testing.T) {
-	const block = "yhunter2"
-	for lead := range len(block) { // the line is cut at every place in it, twice
-		complained := complaint{credentials: newMasker(mysqlBackupConfig("", "", ""))}
-		line := strings.Repeat("y", lead) + strings.Repeat(block, 3*stderrTailBytes/len(block)+200)
-		passed := passedOn(t, func() {
-			for rest := line; rest != ""; {
-				n := min(997, len(rest))
-				_, _ = complained.Write([]byte(rest[:n]))
-				if held := len(complained.line); held > 2*stderrTailBytes {
-					t.Fatalf("%d bytes are held back", held)
-				}
-				rest = rest[n:]
+// What tells a password can be in one write and the password in the next, or a
+// part of it, however long the line is already.
+func TestNothingOfALineIsPassedOnBeforeItsEnd(t *testing.T) {
+	filler := strings.Repeat("y", 3*stderrTailBytes)
+	for said, want := range map[string]string{
+		"hunter2":                        "***",
+		`password="an other one", again`: "password=***, again",
+		"Bearer other, again":            "Bearer *** again",
+	} {
+		line, passed := filler+" "+said+"\r", ""
+		for cut := len(filler); cut < len(line); cut++ {
+			complained := complaint{credentials: newMasker(mysqlBackupConfig("", "", ""))}
+			passed = passedOn(t, func() {
+				_, _ = complained.Write([]byte(line[:cut]))
+				_, _ = complained.Write([]byte(line[cut:] + "the end"))
+				complained.end()
+			})
+			if passed != filler+" "+want+"\rthe end" {
+				t.Fatalf("%q in two writes is passed on as %q", said, passed[len(filler):])
 			}
-			complained.end()
-		})
-		if want := strings.ReplaceAll(line, "hunter2", "***"); passed != want {
-			t.Fatalf("with %d in front, %d of %d passwords are masked", lead,
-				strings.Count(passed, "***"), strings.Count(line, "hunter2"))
+			if kept := complained.String(); !strings.HasSuffix(kept, want+"\rthe end") {
+				t.Fatalf("%q in two writes is kept as %q", said, kept)
+			}
 		}
+	}
+}
+
+// A line longer than any message is left out, and not what follows it.
+func TestALineThatIsTooLongIsNotWaitedFor(t *testing.T) {
+	var complained complaint
+	passed := passedOn(t, func() {
+		for range 5 {
+			_, _ = complained.Write([]byte(strings.Repeat("y", longestLine/3)))
+			if held := len(complained.line); held > longestLine {
+				t.Fatalf("%d bytes are held back", held)
+			}
+		}
+		_, _ = complained.Write([]byte("password=other\nthe reason"))
+		complained.end()
+	})
+	if want := "(a line of over 64 KB is left out)\nthe reason"; passed != want || complained.String() != want {
+		t.Errorf("passed on %.200q and kept %.200q, want %q", passed, complained.String(), want)
 	}
 }

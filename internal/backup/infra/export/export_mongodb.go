@@ -78,7 +78,10 @@ func (e *BackupExecutor) executeExternalMongoExportWithOptions(ctx context.Conte
 	// node, and this is the password to the payment database. The MySQL path was
 	// already fixed this way; masking only ever applied to the copy that was
 	// logged.
-	uri, password := splitMongoPassword(connStr)
+	uri, password, err := splitMongoPassword(connStr)
+	if err != nil {
+		return fmt.Errorf("mongoexport was not started: %w", err)
+	}
 	configPath, removeConfig, err := mongoConfigFile(password)
 	if err != nil {
 		return err
@@ -129,7 +132,8 @@ func (e *BackupExecutor) executeExternalMongoExportWithOptions(ctx context.Conte
 	cmd := exec.CommandContext(ctx, "mongoexport", args...)
 
 	// Display command line arguments with URI credentials masked
-	logrus.Infof("[BackupExecutor] Executing: %s", e.maskSensitiveArgs(append([]string{"mongoexport"}, args...)))
+	logrus.Infof("[BackupExecutor] Executing: %s",
+		e.Masked(e.maskSensitiveArgs(append([]string{"mongoexport"}, args...))))
 
 	output, err := cmd.CombinedOutput()
 	if err != nil {

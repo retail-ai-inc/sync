@@ -5,12 +5,15 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestTheLogDoesNotHoldTheCredentialsOfAJob(t *testing.T) {
 	for _, tc := range []struct{ name, url, password, account, said, want string }{
 		{"as it is", "db:3306", "p w@1", "", "denied with p w@1 at db", "denied with *** at db"},
 		{"in an address", "db", "p w@1", "", "mongodb://u:p%20w%401@db", "mongodb://u:***@db"},
+		{"in an address, with an @ further on", "db", "p w@1", "", "u:p w@1@db and mongodb://u:p%20w%401@db for u@h",
+			"u:***@db and mongodb://u:***@db for u@h"},
 		{"as a query", "db", "p w@1", "", "password=p+w%401", "password=***"},
 		{"quoted", "db", `a"b\c`, "", `parse "a\"b\\c"`, `parse "***"`},
 		{"from the address", "mongodb://u:in%40url@db:27017/x", "", "", "in%40url and in@url", "*** and ***"},
@@ -18,11 +21,16 @@ func TestTheLogDoesNotHoldTheCredentialsOfAJob(t *testing.T) {
 		{"service account", "db", "", "key-1", "gsutil: key-1", "gsutil: ***"},
 		{"one within another", "mongodb://u:abc@db", "abcdef", "", "abcdef abc", "*** ***"},
 		{"as our own address has it", "db", "a b&c", "", "cannot use a%20b%26c", "cannot use ***"},
-		{"before an @ after the host", "mongodb://u:in-url@db:27017/x?authMechanismProperties=A:b@c", "", "",
-			"tried in-url", "tried ***"},
 		{"no password before one", "mongodb://u@db/x?authMechanismProperties=A:b@c", "", "", "b is bad", "b is bad"},
 		{"an @ and a slash in it", "mongodb://u:a/b@c@db/x", "", "", "tried a/b@c", "tried ***"},
+		// Only the whole of it is masked, or an "a" would be, wherever it stands.
+		{"a slash after an @ in it", "u:a@b/c@db/x", "", "", "a table: tried a@b/c", "a table: tried ***"},
 		{"an @ in it, before a tcp address", "u:p@ss@tcp(db:3306)/x", "", "", "p@ss for mysqldump", "*** for mysqldump"},
+		{"an @ in an option", "mongodb://acc:k1==@acc.host/?appName=@acc@", "", "", "k1== is wrong", "*** is wrong"},
+		{"an option in it", "u:p?appName=w@db:27017/?appName=@acc@", "", "", "p?appName=w is wrong", "*** is wrong"},
+		{"what looks like a scheme in it", "u:p://w@db:3306/x", "", "", "p://w is wrong", "*** is wrong"},
+		{"an @ in the user's name", "me@corp:hunter2@db:1", "", "", "hunter2 is wrong", "*** is wrong"},
+		{"an option's name in it", "u:p&appName=w@db:3306/x", "", "", "p&appName=w is wrong", "*** is wrong"},
 		{"none", "mongodb://db:27017", "", "", "mongodb://db:27017 refused", "mongodb://db:27017 refused"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -44,21 +52,55 @@ func TestTheLogDoesNotHoldTheCredentialsOfAJob(t *testing.T) {
 // it found by itself.
 func TestTheLogHoldsNoPasswordOrTokenThatIsNotTheJobsEither(t *testing.T) {
 	for said, want := range map[string]string{
-		"dial mongodb://u:other@db:27017":                 "dial mongodb://u:***@db:27017",
-		"dial mongodb://u:not/esc@ped@db:27017":           "dial mongodb://u:***@db:27017",
-		"no route (token=other): refused":                 "no route (token=*** refused",
-		"--password='other one' is not known":             "--password=*** is not known",
-		"GET /o?access_token=other&alt=json":              "GET /o?access_token=***&alt=json",
-		`got {"client_secret": "oth\"er", "n": 1}`:        `got {"client_secret": ***, "n": 1}`,
-		`sent "{\"password\":\"other\"}" and failed`:      `sent "{\"password\":*** and failed`,
-		"Authorization: Bearer other-other-other-other":   "Authorization: Bearer ***",
+		"dial mongodb://u:other@db:27017":          "dial mongodb://u:***@db:27017",
+		"dial mongodb://u:not/esc@ped@db:27017":    "dial mongodb://u:***@db:27017",
+		"dial mongodb://u:an other@db:27017":       "dial mongodb://u:***@db:27017",
+		"dial mongodb://u:12 other@db:27017":       "dial mongodb://u:***@db:27017",
+		"dial mongodb://u:123456@db for 'u'@'h'":   "dial mongodb://u:***@db for 'u'@'h'",
+		"dial mongodb://u:20-other@db for u@h":     "dial mongodb://u:***@h",
+		`sent "{\"token\": \"Bearer other\"}"`:     `sent "{\"token\": ***`,
+		`invalid token="an other".`:                `invalid token=***`,
+		"--password an other -one --user u":        "--password ***",
+		`token=\'an other\', refused`:              `token=***`,
+		"no route (token=other): refused":          "no route (token=*** refused",
+		"no route, token: Bearer other, refused":   "no route, token: Bearer *** refused",
+		"--password='other one' is not known":      "--password=*** is not known",
+		"--password other --user u":                "--password ***",
+		"GET /o?access_token=other&alt=json":       "GET /o?access_token=***&alt=json",
+		"GET /o?q=1&password=other HTTP/1.1":       "GET /o?q=1&password=*** HTTP/1.1",
+		`got {"client_secret": "oth\"er", "n": 1}`: `got {"client_secret": ***, "n": 1}`,
+		// Where a password without quotes ends is known to nobody.
+		"password=an other & one: refused\r\nagain": "password=***\r\nagain",
+		`sent "{\"password\": \"an other\"}" twice`: `sent "{\"password\": ***`,
+		`password: "an "other" one" is wrong`:       `password: ***`,
+		"password='it''s other' is wrong":           "password=***",
+		"Authorization: Basic b3RoZXI=":             "Authorization: ***",
+		"-H 'X-Auth: Bearer other' https://h":       "-H 'X-Auth: Bearer *** https://h",
+		"the bearer token: other":                   "the bearer token: ***",
+
+		// Nothing is hidden there, and it says why the command failed.
 		"denied for 'u'@'h' (using password: YES) at 1":   "denied for 'u'@'h' (using password: YES) at 1",
-		"denied for 'u'@'h' (using password: NO)":         "denied for 'u'@'h' (using password: NO)",
+		"denied (using password: NO), then token=other":   "denied (using password: NO), then token=***",
 		"unexpected token at 5, duplicate for key = 'uk'": "unexpected token at 5, duplicate for key = 'uk'",
+		"mongodb://db:27017 refused 'u'@'h'":              "mongodb://db:27017 refused 'u'@'h'",
+		"an invalid bearer token\nmongodb://a:1,b:2/ x":   "an invalid bearer token\nmongodb://a:1,b:2/ x",
 	} {
-		if got := (masker{}).mask(said); got != want {
+		got := (masker{}).mask(said)
+		if got != want {
 			t.Errorf("%q is logged as %q, want %q", said, got, want)
 		}
+		// What a command said is masked once by itself and once within the error.
+		if again := (masker{}).mask(got); again != got {
+			t.Errorf("%q becomes %q when it is masked again", got, again)
+		}
+	}
+}
+
+func TestAVeryLongLineIsMaskedInGoodTime(t *testing.T) {
+	started := time.Now()
+	(masker{}).mask(strings.Repeat("http://h:80 token=a (using password: NO) ", 50_000))
+	if took := time.Since(started); took > 20*time.Second {
+		t.Errorf("2 MB in one line took %v", took)
 	}
 }
 

@@ -21,7 +21,10 @@ func (e *BackupExecutor) executeExternalMySQLBackupSimple(ctx context.Context, c
 
 	e.logMemoryUsage("MYSQL_BACKUP_START")
 
-	host, port, username, password := buildMySQLConnectionString(connectionURL, config.Database.Username, config.Database.Password)
+	host, port, username, password, err := buildMySQLConnectionString(connectionURL, config.Database.Username, config.Database.Password)
+	if err != nil {
+		return err
+	}
 
 	baseTableName := e.extractTablePrefix(table)
 	logrus.Infof("[BackupExecutor] 🔍 Original table name: %s, extracted base name: %s", table, baseTableName)
@@ -225,7 +228,8 @@ func (e *BackupExecutor) executeExternalMySQLDump(ctx context.Context, host, por
 	cmd.Stderr = &complained
 
 	// Display command line arguments with password masked
-	logrus.Infof("[BackupExecutor] Executing: %s", e.maskMySQLPassword(append([]string{"mysqldump"}, args...)))
+	logrus.Infof("[BackupExecutor] Executing: %s",
+		e.Masked(e.maskMySQLPassword(append([]string{"mysqldump"}, args...))))
 
 	err = cmd.Run()
 	complained.end()
@@ -345,27 +349,30 @@ except Exception as e:
 
 	// Display command line arguments with password masked
 	logrus.Infof("[BackupExecutor] Executing: %s | python3 -c '<csv conversion>' > %s",
-		e.maskMySQLPassword(append([]string{"mysql"}, mysqlArgs...)), outputPath)
+		e.Masked(e.maskMySQLPassword(append([]string{"mysql"}, mysqlArgs...))), outputPath)
 	logrus.Infof("[BackupExecutor] Using Python csv module for proper CSV formatting with special character handling")
 
 	if err := pythonCmd.Start(); err != nil {
 		return fmt.Errorf("failed to start python command: %w", err)
 	}
 
-	if err := mysqlCmd.Start(); err != nil {
-		return fmt.Errorf("failed to start mysql command: %w", err)
+	startErr := mysqlCmd.Start()
+	var mysqlErr error
+	if startErr == nil {
+		mysqlErr = mysqlCmd.Wait()
+		mysqlComplained.end()
 	}
-
-	err = mysqlCmd.Wait()
-	mysqlComplained.end()
-	if err != nil {
-		return fmt.Errorf("mysql command failed: %w%s", err, mysqlComplained.said())
-	}
-
-	err = pythonCmd.Wait()
+	// Without mysql there is nothing more to read, so this one ends whatever
+	// became of the other.
+	pythonErr := pythonCmd.Wait()
 	pythonComplained.end()
-	if err != nil {
-		return fmt.Errorf("python csv conversion failed: %w%s", err, pythonComplained.said())
+	switch {
+	case startErr != nil:
+		return fmt.Errorf("failed to start mysql command: %w", startErr)
+	case mysqlErr != nil:
+		return fmt.Errorf("mysql command failed: %w%s", mysqlErr, mysqlComplained.said())
+	case pythonErr != nil:
+		return fmt.Errorf("python csv conversion failed: %w%s", pythonErr, pythonComplained.said())
 	}
 	if err := outFile.Close(); err != nil {
 		return fmt.Errorf("close the CSV output: %w", err)
@@ -400,7 +407,10 @@ func (e *BackupExecutor) exportMySQLMergedTables(ctx context.Context, connection
 
 	e.logMemoryUsage("MYSQL_MERGED_START")
 
-	host, port, username, password := buildMySQLConnectionString(connectionURL, config.Database.Username, config.Database.Password)
+	host, port, username, password, err := buildMySQLConnectionString(connectionURL, config.Database.Username, config.Database.Password)
+	if err != nil {
+		return err
+	}
 
 	baseTableName := e.extractTablePrefix(tables[0])
 	logrus.Infof("[BackupExecutor] 🔍 Original table name: %s, extracted base name: %s", tables[0], baseTableName)
@@ -520,7 +530,10 @@ func (e *BackupExecutor) getMySQLTables(ctx context.Context, config *ExecutorBac
 	// Parse connection URL. The credentials are the job's own fields: this used
 	// to read them out of the URL, where they never were — the two return values
 	// were always empty, so every one of these connections was anonymous.
-	host, port := parseMySQLConnectionURL(config.Database.URL)
+	host, port, err := parseMySQLConnectionURL(config.Database.URL)
+	if err != nil {
+		return nil, err
+	}
 
 	dsn := fmt.Sprintf("%s:%s@tcp(%s:%s)/%s",
 		config.Database.Username, config.Database.Password, host, port, config.Database.Database)
