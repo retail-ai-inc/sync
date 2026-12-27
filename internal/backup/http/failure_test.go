@@ -82,11 +82,14 @@ exit 1
 		}
 	}
 
-	// The log is where the whole of it stays, apart from the password.
-	if strings.Contains(logged.String(), "s3cret-pw") {
-		t.Errorf("the log holds the password: %s", logged.String())
+	// The log is where the whole of it stays, apart from the password and from the
+	// token, which the job's settings know nothing of.
+	for _, secret := range []string{"s3cret-pw", "other-secret"} {
+		if strings.Contains(logged.String(), secret) {
+			t.Errorf("the log holds %s: %s", secret, logged.String())
+		}
 	}
-	if !strings.Contains(logged.String(), "cannot reach mongodb://reader:***@db:27017") {
+	if !strings.Contains(logged.String(), "cannot reach mongodb://reader:***@db:27017 (token=*** connection refused") {
 		t.Errorf("the log lost what the command said: %s", logged.String())
 	}
 }

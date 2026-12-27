@@ -1,7 +1,6 @@
 package export
 
 import (
-	"bytes"
 	"io"
 	"os"
 	"strings"
@@ -23,28 +22,54 @@ const stderrTailBytes = 4 << 10
 // complaint collects what a command writes to standard error, keeping the last
 // few kilobytes of it, and passes it through to this process's standard error
 // so the container log still has the whole of it.
+//
+// Both without the credentials, and so by whole lines: a command writes whenever
+// its buffer is full, and neither half of a password is one.
 type complaint struct {
-	kept bytes.Buffer
-	// credentials are masked in what is passed through.
+	// kept is masked before it is cut, or the end of a password could be left at
+	// the start of it.
+	kept string
+	// line is the part of the last line that has been written so far.
+	line        string
 	credentials masker
 }
 
 func (c *complaint) Write(p []byte) (int, error) {
-	_, err := io.WriteString(os.Stderr, c.credentials.mask(string(p)))
-	c.kept.Write(p)
-	if c.kept.Len() > stderrTailBytes {
-		trimmed := c.kept.Bytes()[c.kept.Len()-stderrTailBytes:]
-		rest := make([]byte, len(trimmed))
-		copy(rest, trimmed)
-		c.kept.Reset()
-		c.kept.Write(rest)
+	text := c.line + string(p)
+	end := strings.LastIndexByte(text, '\n') + 1
+	if len(text)-end > 2*stderrTailBytes {
+		// A line this long is not waited for. What goes ahead is masked, and leaves
+		// behind more than a password can be long.
+		text = c.credentials.mask(text)
+		end = len(text) - min(len(text), stderrTailBytes)
 	}
-	return len(p), err
+	c.line = text[end:]
+	return len(p), c.pass(text[:end])
 }
+
+// end passes on a last line that the command did not finish. To be called when
+// the command has ended.
+func (c *complaint) end() {
+	line := c.line
+	c.line = ""
+	_ = c.pass(line)
+}
+
+func (c *complaint) pass(text string) error {
+	if text == "" {
+		return nil
+	}
+	masked := c.credentials.mask(text)
+	c.kept = tail(c.kept + masked)
+	_, err := io.WriteString(os.Stderr, masked)
+	return err
+}
+
+func tail(text string) string { return text[len(text)-min(len(text), stderrTailBytes):] }
 
 // String is what to put in the error, or "" when the command said nothing.
 func (c *complaint) String() string {
-	return strings.TrimSpace(c.kept.String())
+	return strings.TrimSpace(tail(c.kept + c.credentials.mask(c.line)))
 }
 
 // said renders a command's complaint for an error message, with a leading

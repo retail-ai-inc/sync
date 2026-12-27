@@ -227,7 +227,9 @@ func (e *BackupExecutor) executeExternalMySQLDump(ctx context.Context, host, por
 	// Display command line arguments with password masked
 	logrus.Infof("[BackupExecutor] Executing: %s", e.maskMySQLPassword(append([]string{"mysqldump"}, args...)))
 
-	if err := cmd.Run(); err != nil {
+	err = cmd.Run()
+	complained.end()
+	if err != nil {
 		return fmt.Errorf("mysqldump failed: %w%s", err, complained.said())
 	}
 	if err := outFile.Close(); err != nil {
@@ -354,11 +356,15 @@ except Exception as e:
 		return fmt.Errorf("failed to start mysql command: %w", err)
 	}
 
-	if err := mysqlCmd.Wait(); err != nil {
+	err = mysqlCmd.Wait()
+	mysqlComplained.end()
+	if err != nil {
 		return fmt.Errorf("mysql command failed: %w%s", err, mysqlComplained.said())
 	}
 
-	if err := pythonCmd.Wait(); err != nil {
+	err = pythonCmd.Wait()
+	pythonComplained.end()
+	if err != nil {
 		return fmt.Errorf("python csv conversion failed: %w%s", err, pythonComplained.said())
 	}
 	if err := outFile.Close(); err != nil {

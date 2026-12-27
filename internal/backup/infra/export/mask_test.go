@@ -17,6 +17,12 @@ func TestTheLogDoesNotHoldTheCredentialsOfAJob(t *testing.T) {
 		{"from one that does not parse", "mongodb://u:50%z@w@db", "", "", "bad mongodb://u:50%z@w@db", "bad mongodb://u:***@db"},
 		{"service account", "db", "", "key-1", "gsutil: key-1", "gsutil: ***"},
 		{"one within another", "mongodb://u:abc@db", "abcdef", "", "abcdef abc", "*** ***"},
+		{"as our own address has it", "db", "a b&c", "", "cannot use a%20b%26c", "cannot use ***"},
+		{"before an @ after the host", "mongodb://u:in-url@db:27017/x?authMechanismProperties=A:b@c", "", "",
+			"tried in-url", "tried ***"},
+		{"no password before one", "mongodb://u@db/x?authMechanismProperties=A:b@c", "", "", "b is bad", "b is bad"},
+		{"an @ and a slash in it", "mongodb://u:a/b@c@db/x", "", "", "tried a/b@c", "tried ***"},
+		{"an @ in it, before a tcp address", "u:p@ss@tcp(db:3306)/x", "", "", "p@ss for mysqldump", "*** for mysqldump"},
 		{"none", "mongodb://db:27017", "", "", "mongodb://db:27017 refused", "mongodb://db:27017 refused"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -31,6 +37,28 @@ func TestTheLogDoesNotHoldTheCredentialsOfAJob(t *testing.T) {
 
 	if got := (&BackupExecutor{}).Masked("no job read yet"); got != "no job read yet" {
 		t.Errorf("before a job is read, got %q", got)
+	}
+}
+
+// A command also says what it was not given: the token it fetched, or a setting
+// it found by itself.
+func TestTheLogHoldsNoPasswordOrTokenThatIsNotTheJobsEither(t *testing.T) {
+	for said, want := range map[string]string{
+		"dial mongodb://u:other@db:27017":                 "dial mongodb://u:***@db:27017",
+		"dial mongodb://u:not/esc@ped@db:27017":           "dial mongodb://u:***@db:27017",
+		"no route (token=other): refused":                 "no route (token=*** refused",
+		"--password='other one' is not known":             "--password=*** is not known",
+		"GET /o?access_token=other&alt=json":              "GET /o?access_token=***&alt=json",
+		`got {"client_secret": "oth\"er", "n": 1}`:        `got {"client_secret": ***, "n": 1}`,
+		`sent "{\"password\":\"other\"}" and failed`:      `sent "{\"password\":*** and failed`,
+		"Authorization: Bearer other-other-other-other":   "Authorization: Bearer ***",
+		"denied for 'u'@'h' (using password: YES) at 1":   "denied for 'u'@'h' (using password: YES) at 1",
+		"denied for 'u'@'h' (using password: NO)":         "denied for 'u'@'h' (using password: NO)",
+		"unexpected token at 5, duplicate for key = 'uk'": "unexpected token at 5, duplicate for key = 'uk'",
+	} {
+		if got := (masker{}).mask(said); got != want {
+			t.Errorf("%q is logged as %q, want %q", said, got, want)
+		}
 	}
 }
 
