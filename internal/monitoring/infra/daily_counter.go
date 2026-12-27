@@ -26,6 +26,7 @@ func LogYesterdayMySQLToMongoDBVolume(ctx context.Context, sc config.SyncConfig,
 
 	srcDBName := dsn.GetDatabaseName(dsn.SourceType(sc.Type), sc.SourceConnection)
 	tgtDBName := dsn.GetDatabaseName(dsn.TargetType(sc.Type), sc.TargetConnection)
+	tables := mappedTables(sc.Mappings)
 	report := func(table config.TableMapping, srcCount, tgtCount int64) {
 		counts = append(counts, DailyCount{
 			TaskID: sc.ID,
@@ -34,11 +35,9 @@ func LogYesterdayMySQLToMongoDBVolume(ctx context.Context, sc config.SyncConfig,
 		})
 	}
 	unreachable := func() []DailyCount {
-		for _, mapping := range sc.Mappings {
-			for _, table := range mapping.Tables {
-				if field, err := domain.DailyField(table.SourceTable, table.CountQuery); field != "" || err != nil {
-					report(table, -1, -1)
-				}
+		for _, table := range tables {
+			if field, err := domain.DailyField(table.SourceTable, table.CountQuery); field != "" || err != nil {
+				report(table, -1, -1)
 			}
 		}
 		return counts
@@ -60,54 +59,52 @@ func LogYesterdayMySQLToMongoDBVolume(ctx context.Context, sc config.SyncConfig,
 	}
 	defer func() { _ = client.Disconnect(context.WithoutCancel(ctx)) }()
 
-	for _, mapping := range sc.Mappings {
-		for _, table := range mapping.Tables {
-			fields := logrus.Fields{
-				"sync_task_id":   sc.ID,
-				"db_type":        strings.ToUpper(sc.Type),
-				"src_db":         srcDBName,
-				"src_table":      table.SourceTable,
-				"tgt_db":         tgtDBName,
-				"tgt_coll":       table.TargetTable,
-				"yesterday_date": yesterdayStart.Format("2006-01-02"),
-			}
-			field, err := domain.DailyField(table.SourceTable, table.CountQuery)
-			if err != nil {
-				log.WithError(err).WithFields(fields).Error("[Monitor] Could not take the daily summary")
-				report(table, -1, -1)
-				continue
-			}
-			if field == "" {
-				continue
-			}
-			column, err := lookUpDailyColumn(ctx, source, srcDBName, table.SourceTable, field)
-			if err != nil {
-				log.WithError(err).WithFields(fields).Error("[Monitor] Could not take the daily summary")
-				report(table, -1, -1)
-				continue
-			}
-
-			srcCount, err := column.countSource(ctx, source, yesterdayStart, yesterdayEnd)
-			if err != nil {
-				log.WithError(err).WithFields(fields).Error("Failed to get yesterday's source table count")
-				srcCount = -1
-			}
-			tgtCount, err := column.countTarget(ctx, client.Database(tgtDBName).Collection(table.TargetTable),
-				yesterdayStart, yesterdayEnd)
-			if err != nil {
-				log.WithError(err).WithFields(fields).Error("Failed to get yesterday's target collection count")
-				tgtCount = -1
-			}
-
-			fields["src_yesterday_count"] = srcCount
-			fields["tgt_yesterday_count"] = tgtCount
-			fields["synced_yesterday"] = tgtCount
-			fields["date_field"] = column.name
-			fields["monitor_action"] = "daily_sync_summary"
-			log.WithFields(fields).Info("daily_sync_summary")
-
-			report(table, srcCount, tgtCount)
+	for _, table := range tables {
+		fields := logrus.Fields{
+			"sync_task_id":   sc.ID,
+			"db_type":        strings.ToUpper(sc.Type),
+			"src_db":         srcDBName,
+			"src_table":      table.SourceTable,
+			"tgt_db":         tgtDBName,
+			"tgt_coll":       table.TargetTable,
+			"yesterday_date": yesterdayStart.Format("2006-01-02"),
 		}
+		field, err := domain.DailyField(table.SourceTable, table.CountQuery)
+		if err != nil {
+			log.WithError(err).WithFields(fields).Error("[Monitor] Could not take the daily summary")
+			report(table, -1, -1)
+			continue
+		}
+		if field == "" {
+			continue
+		}
+		column, err := lookUpDailyColumn(ctx, source, srcDBName, table.SourceTable, field)
+		if err != nil {
+			log.WithError(err).WithFields(fields).Error("[Monitor] Could not take the daily summary")
+			report(table, -1, -1)
+			continue
+		}
+
+		srcCount, err := column.countSource(ctx, source, yesterdayStart, yesterdayEnd)
+		if err != nil {
+			log.WithError(err).WithFields(fields).Error("Failed to get yesterday's source table count")
+			srcCount = -1
+		}
+		tgtCount, err := column.countTarget(ctx, client.Database(tgtDBName).Collection(table.TargetTable),
+			yesterdayStart, yesterdayEnd)
+		if err != nil {
+			log.WithError(err).WithFields(fields).Error("Failed to get yesterday's target collection count")
+			tgtCount = -1
+		}
+
+		fields["src_yesterday_count"] = srcCount
+		fields["tgt_yesterday_count"] = tgtCount
+		fields["synced_yesterday"] = tgtCount
+		fields["date_field"] = column.name
+		fields["monitor_action"] = "daily_sync_summary"
+		log.WithFields(fields).Info("daily_sync_summary")
+
+		report(table, srcCount, tgtCount)
 	}
 	return counts
 }

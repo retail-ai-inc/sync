@@ -13,6 +13,7 @@ import (
 	"github.com/retail-ai-inc/sync/internal/platform/dsn"
 	"github.com/retail-ai-inc/sync/internal/platform/metrics"
 	"github.com/retail-ai-inc/sync/internal/platform/slack"
+	"github.com/retail-ai-inc/sync/internal/replication/domain"
 	"github.com/sirupsen/logrus"
 )
 
@@ -153,9 +154,9 @@ func checkStopped(ctx context.Context, n notifier, log *logrus.Logger, tasks []c
 
 	var alerted []string
 	for _, task := range tasks {
-		id := strconv.Itoa(task.ID)
+		id, series := strconv.Itoa(task.ID), seriesOf(task)
 		key := "stopped:" + id
-		if !task.Enable || (blocked[id] < 1 && up[id] >= 1) {
+		if !task.Enable || (blocked[series] < 1 && up[series] >= 1) {
 			delete(downSince, key)
 			delete(lastAlert, key)
 			continue
@@ -166,7 +167,7 @@ func checkStopped(ctx context.Context, n notifier, log *logrus.Logger, tasks []c
 			downSince[key] = now
 		}
 		down := now.Sub(since)
-		if blocked[id] < 1 && down.Seconds() < lagThreshold() {
+		if blocked[series] < 1 && down.Seconds() < lagThreshold() {
 			continue
 		}
 		if at, told := lastAlert[key]; told && now.Sub(at) < lagAlertCooldown {
@@ -176,10 +177,12 @@ func checkStopped(ctx context.Context, n notifier, log *logrus.Logger, tasks []c
 		alerted = append(alerted, id)
 
 		what := fmt.Sprintf("has not been running for %.0fs and keeps being restarted", down.Seconds())
-		if blocked[id] >= 1 {
+		if blocked[series] >= 1 {
 			what = "has stopped and will not restart by itself"
 		}
-		reportStopped(ctx, n, log, task, what, "Nothing is being copied.")
+		message := stoppedMessage(task, what, "Nothing is being copied.")
+		log.Error(message)
+		sendStopped(ctx, n, log, message)
 	}
 	return alerted
 }
@@ -190,6 +193,8 @@ type fallRecord struct {
 	// ran says the task has been seen running since it last fell.
 	ran   bool
 	falls []time.Time
+	// untold says Slack has not taken the report of these falls yet.
+	untold bool
 }
 
 // checkFalling reports a task that keeps stopping after it has run for a while.
@@ -199,69 +204,86 @@ type fallRecord struct {
 // few minutes was never reported, and there is no lag to report before the copy
 // is done. Only a stop that follows a run counts, so one long outage counts once
 // however many times the task is started during it.
+//
+// The other checks report a state and say it again while it lasts. This one
+// reports a stop, and the next may be hours away: what Slack would not take when
+// it happened is offered again at every check, until it does or the falls are
+// too long ago to tell anybody about.
 func checkFalling(ctx context.Context, n notifier, log *logrus.Logger, tasks []config.SyncConfig,
 	lastAlert map[string]time.Time, records map[string]*fallRecord, now time.Time) []string {
 	restarts, up := valueByTask(metrics.RestartsTotal), valueByTask(metrics.TaskUp)
 
 	var alerted []string
 	for _, task := range tasks {
-		id := strconv.Itoa(task.ID)
+		id, series := strconv.Itoa(task.ID), seriesOf(task)
 		if !task.Enable {
 			delete(records, id)
 			continue
 		}
 		record, seen := records[id]
-		if !seen || restarts[id] < record.restarts {
-			record = &fallRecord{restarts: restarts[id]}
+		if !seen || restarts[series] < record.restarts {
+			record = &fallRecord{restarts: restarts[series]}
 			records[id] = record
 		}
-		fell := record.ran && restarts[id] > record.restarts
+		fell := record.ran && restarts[series] > record.restarts
 		if fell {
 			record.falls = append(record.falls, now)
 			record.ran = false
 		}
-		record.restarts = restarts[id]
-		record.ran = record.ran || up[id] >= 1
+		record.restarts = restarts[series]
+		record.ran = record.ran || up[series] >= 1
 		for len(record.falls) > 0 && now.Sub(record.falls[0]) > fallWindow {
 			record.falls = record.falls[1:]
 		}
-		if !fell || len(record.falls) < fallsBeforeAlert {
+		if len(record.falls) < fallsBeforeAlert {
+			record.untold = false
 			continue
 		}
 		key := "falling:" + id
-		if at, told := lastAlert[key]; told && now.Sub(at) < lagAlertCooldown {
+		at, reported := lastAlert[key]
+		due := fell && (!reported || now.Sub(at) >= lagAlertCooldown)
+		if !due && !record.untold {
 			continue
 		}
-		lastAlert[key] = now
-		alerted = append(alerted, id)
 
-		reportStopped(ctx, n, log, task,
+		message := stoppedMessage(task,
 			fmt.Sprintf("keeps stopping: %d times in the last %.0f minutes", len(record.falls),
 				math.Ceil(now.Sub(record.falls[0]).Minutes())),
 			"It is started again each time. A first copy that keeps stopping never finishes.")
+		if due {
+			lastAlert[key] = now
+			alerted = append(alerted, id)
+			log.Error(message)
+		}
+		record.untold = !sendStopped(ctx, n, log, message)
 	}
 	return alerted
 }
 
-// reportStopped says what became of a task, to the log and to Slack.
-func reportStopped(ctx context.Context, n notifier, log *logrus.Logger, task config.SyncConfig, what, effect string) {
-	message := fmt.Sprintf("🚨 Replication %s\n\nTask: %d\nName: %s\nEngine: %s\nSource: %s\nTarget: %s\n\n"+
+// stoppedMessage says what became of a task.
+func stoppedMessage(task config.SyncConfig, what, effect string) string {
+	return fmt.Sprintf("🚨 Replication %s\n\nTask: %d\nName: %s\nEngine: %s\nSource: %s\nTarget: %s\n\n"+
 		"%s The log says why, on the line that begins \"Task %d has stopped\" or "+
 		"\"Task %d stopped\". Deal with it before the source drops the changes this task has not read.",
 		what, task.ID, task.TaskName, task.Type,
 		dsn.Endpoint(dsn.SourceType(task.Type), task.SourceConnection),
 		dsn.Endpoint(dsn.TargetType(task.Type), task.TargetConnection), effect, task.ID, task.ID)
+}
 
-	log.Error(message)
+// sendStopped sends such a message to Slack and reports whether that is done
+// with, which it also is when no Slack is set up.
+func sendStopped(ctx context.Context, n notifier, log *logrus.Logger, message string) bool {
 	if n == nil || !n.IsConfigured() {
-		return
+		return true
 	}
 	if err := n.SendNotification(ctx, message, &slack.SlackNotificationOptions{
 		AlertType: slack.SlackAlertDanger,
 		Trigger:   "replication-stopped",
 	}); err != nil {
 		log.Warnf("[Monitor] Could not send the stopped task alert: %v", err)
+		return false
 	}
+	return true
 }
 
 // endpointsOf names the two sides of the task a measurement is about. Only
@@ -271,20 +293,33 @@ func endpointsOf(labels metrics.Labels) (source, target string) {
 		return labels["source"], labels["target"]
 	}
 	for _, info := range metrics.Default.Snapshot(metrics.TaskInfo) {
-		if info.Labels["task"] == labels["task"] {
+		if seriesKey(info.Labels) == seriesKey(labels) {
 			return info.Labels["source"], info.Labels["target"]
 		}
 	}
 	return "", ""
 }
 
-// valueByTask reads one gauge as a number per task.
+// valueByTask reads one gauge as a number per task, by seriesKey.
 func valueByTask(name string) map[string]float64 {
 	values := map[string]float64{}
 	for _, sample := range metrics.Default.Snapshot(name) {
-		values[sample.Labels["task"]] = sample.Value
+		values[seriesKey(sample.Labels)] = sample.Value
 	}
 	return values
+}
+
+// seriesKey names the task a series is about, and its engine: a task that is
+// changed to another kind leaves the series of the one before behind. Which of
+// the two was read came down to chance, and a task that was running was reported
+// as stopped every quarter of an hour.
+func seriesKey(labels metrics.Labels) string {
+	return labels["task"] + " " + labels["engine"]
+}
+
+// seriesOf is the seriesKey of what a task reports now.
+func seriesOf(task config.SyncConfig) string {
+	return seriesKey(metrics.Labels{"task": strconv.Itoa(task.ID), "engine": domain.EngineLabel(task.Type)})
 }
 
 // checkLag reports the tasks that are further behind than the threshold, and

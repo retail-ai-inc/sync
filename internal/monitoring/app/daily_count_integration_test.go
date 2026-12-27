@@ -108,6 +108,25 @@ func TestADateIsCountedForYesterdayAlone(t *testing.T) {
 	}
 }
 
+// A mapping may leave out the target's name when it is the source's, and the
+// tasks copy such a table. The summary counted a collection without a name.
+func TestATableWithoutATargetNameIsCountedUnderItsOwn(t *testing.T) {
+	sc, exec, collection := dailyPair(t, "BookedOn")
+	table := sc.Mappings[0].Tables[0].SourceTable
+	sc.Mappings[0].Tables[0].TargetTable = ""
+	exec("INSERT INTO $t (BookedOn) VALUES ('2026-03-09'),('2026-03-09')")
+	at := time.Date(2026, 3, 9, 0, 0, 0, 0, time.UTC)
+	archive(t, collection, "BookedOn", at, at)
+
+	got, logged, reported := summarise(t, sc)
+	if got != "2/2" {
+		t.Errorf("counted %q, want 2/2\n%s", got, logged)
+	}
+	if len(reported) != 1 || reported[0].Target != targetDB+"."+table {
+		t.Errorf("reported %+v, want the collection named %s", reported, table)
+	}
+}
+
 // Midnight in Japan is 15:00 UTC, which is how both sides store it.
 func TestATimeIsCountedInTheDayItFellOnInJapan(t *testing.T) {
 	sc, exec, collection := dailyPair(t, "CreatedAt")

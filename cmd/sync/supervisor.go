@@ -183,6 +183,12 @@ func (s *supervisor) apply(ctx context.Context, cfg *config.Config) {
 			s.log.Infof("Task %d is no longer enabled, stopping it", id)
 		}
 		s.stop(id)
+		if keep && taskLabels(wanted)["engine"] != task.labels["engine"] {
+			// Of another kind from here on, so what it said as the one before says
+			// nothing about it: left standing, its task_up=0 reads as a task that is
+			// down for as long as this process runs.
+			metrics.Default.Forget(task.labels)
+		}
 	}
 
 	for id, sc := range desired {

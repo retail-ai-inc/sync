@@ -647,3 +647,44 @@ func TestCorrectingAnUnknownEngineClearsItsBlockedSeries(t *testing.T) {
 		t.Errorf("sync_task_blocked{engine=mysql} = %v (found=%v), want 0", value, found)
 	}
 }
+
+// What a task reported as the kind it was before is about nothing that exists.
+// Left standing, it said for as long as the process ran that a task was down.
+func TestATaskChangedToAnotherKindLeavesNoSeriesBehind(t *testing.T) {
+	s := runWith(t, func(sc config.SyncConfig, _ *config.Config, _ *logrus.Logger) func(context.Context) error {
+		return func(ctx context.Context) error {
+			metrics.SetTaskUp(taskLabels(sc), true)
+			defer metrics.SetTaskUp(taskLabels(sc), false)
+			<-ctx.Done()
+			return nil
+		}
+	})
+	ctx := context.Background()
+
+	before := baseTask()
+	before.ID, before.Type = 64, "mysql-mongodb"
+	after := before
+	after.Type = "mongodb"
+	t.Cleanup(func() { metrics.Default.Forget(taskLabels(after)) })
+	other := baseTask()
+	other.ID, other.Type = 65, "mysql-mongodb"
+	t.Cleanup(func() { metrics.Default.Forget(taskLabels(other)) })
+	metrics.CountRestart(taskLabels(before))
+	metrics.CountRestart(taskLabels(other))
+
+	s.apply(ctx, cfgWith(before, other))
+	s.apply(ctx, cfgWith(after, other))
+
+	for _, name := range []string{metrics.TaskUp, metrics.TaskBlocked, metrics.RestartsTotal} {
+		kept := false
+		for _, sample := range metrics.Default.Snapshot(name) {
+			if sample.Labels["task"] == "64" && sample.Labels["engine"] == "mysql-mongodb" {
+				t.Errorf("%s is still %v for the kind the task was before", name, sample.Value)
+			}
+			kept = kept || sample.Labels["task"] == "65"
+		}
+		if !kept && name == metrics.RestartsTotal {
+			t.Errorf("%s of the other task is gone too", name)
+		}
+	}
+}

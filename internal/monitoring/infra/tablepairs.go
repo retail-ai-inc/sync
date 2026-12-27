@@ -48,13 +48,11 @@ func postgresPairs(ctx context.Context, mapping config.DatabaseMapping, source *
 	return discovery.SamePairs(names), nil
 }
 
-// mongoTables reports the collections to compare, as whole mappings: a
-// configured collection can carry a count query and a discovered one cannot.
-func mongoTables(ctx context.Context, sc config.SyncConfig,
-	source *mongo.Database) ([]config.TableMapping, error) {
-
-	var configured []config.TableMapping
-	for _, mapping := range sc.Mappings {
+// mappedTables lists the tables a task names, each with its name on the target,
+// which a mapping may leave out when it is the same.
+func mappedTables(mappings []config.DatabaseMapping) []config.TableMapping {
+	var tables []config.TableMapping
+	for _, mapping := range mappings {
 		for _, table := range mapping.Tables {
 			if table.SourceTable == "" {
 				continue
@@ -62,10 +60,18 @@ func mongoTables(ctx context.Context, sc config.SyncConfig,
 			if table.TargetTable == "" {
 				table.TargetTable = table.SourceTable
 			}
-			configured = append(configured, table)
+			tables = append(tables, table)
 		}
 	}
-	if len(configured) > 0 {
+	return tables
+}
+
+// mongoTables reports the collections to compare, as whole mappings: a
+// configured collection can carry a count query and a discovered one cannot.
+func mongoTables(ctx context.Context, sc config.SyncConfig,
+	source *mongo.Database) ([]config.TableMapping, error) {
+
+	if configured := mappedTables(sc.Mappings); len(configured) > 0 {
 		return configured, nil
 	}
 

@@ -229,13 +229,16 @@ func TestAMySQLToMongoDBTaskThatCannotConnectNamesItsTables(t *testing.T) {
 			"conditions": []map[string]interface{}{{"field": "created_at", "operator": operator, "value": "daily"}}}}
 	}
 	mappings := []config.DatabaseMapping{{Tables: []config.TableMapping{table("orders", "dateRange"), table("users", "=")}}}
+	// A mapping may leave the target's name out when it is the same.
+	mappings[0].Tables[0].TargetTable = ""
 	for name, sc := range map[string]config.SyncConfig{
 		"source": {SourceConnection: "nonsense", TargetConnection: "mongodb://127.0.0.1:1/dr"},
 		"target": {SourceConnection: "u:p@tcp(127.0.0.1:1)/shop", TargetConnection: "nonsense://h/dr"},
 	} {
 		sc.ID, sc.Type, sc.Mappings = 3, "mysql-mongodb", mappings
 		counts := LogYesterdayMySQLToMongoDBVolume(context.Background(), sc, logger, reportedDay, reportedDay)
-		if len(counts) != 1 || !strings.HasSuffix(counts[0].Source, ".orders") || !counts[0].failed() {
+		if len(counts) != 1 || !strings.HasSuffix(counts[0].Source, ".orders") ||
+			!strings.HasSuffix(counts[0].Target, ".orders") || !counts[0].failed() {
 			t.Errorf("%s: reported %+v, want the one table that has a date condition", name, counts)
 		}
 	}

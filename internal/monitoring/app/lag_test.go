@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -332,6 +333,32 @@ func TestARunningOrDisabledTaskIsNotReportedAsStopped(t *testing.T) {
 	}
 }
 
+// A task that is changed to another kind leaves the series of the one before
+// behind, and the checks read either of the two: a task that was running was
+// reported as stopped, again and again.
+func TestATaskChangedToAnotherKindIsJudgedByItsOwnSeries(t *testing.T) {
+	before := metrics.Labels{"task": "9106", "engine": "mysql-mongodb"}
+	metrics.SetTaskUp(before, false)
+	metrics.SetTaskBlocked(before, true)
+	metrics.SetTaskInfo(before, "kyoto:3306/shop", "kobe:27017/shop")
+	t.Cleanup(func() { metrics.Default.Forget(before) })
+
+	for range 50 { // the series come in no fixed order
+		if said := stoppedFor(t, 9106, true, false, true, 0, time.Hour); len(said) != 0 {
+			t.Fatalf("a running task was reported: %q", said)
+		}
+	}
+
+	now := metrics.Labels{"task": "9106", "engine": "mysql"}
+	metrics.SetTaskInfo(now, "tokyo:3306/shop", "osaka:3306/shop")
+	t.Cleanup(func() { metrics.Default.Forget(now) })
+	for range 50 {
+		if source, target := endpointsOf(now); source != "tokyo:3306/shop" || target != "osaka:3306/shop" {
+			t.Fatalf("the task is said to go from %q to %q", source, target)
+		}
+	}
+}
+
 // The engines report the lag without the endpoints, which are on
 // sync_task_info alone, and the message used to leave both blank.
 func TestALagAlertNamesTheTwoSides(t *testing.T) {
@@ -435,6 +462,64 @@ func TestATaskThatRecoversIsNotReportedAsFalling(t *testing.T) {
 	if len(n.messages) != 0 {
 		t.Errorf("stops from before the window were counted: %q", n.messages)
 	}
+}
+
+// The report is made at a stop, and there may be no other for hours: what Slack
+// did not take then was never said.
+func TestAReportSlackDidNotTakeIsSentWhenItIsBack(t *testing.T) {
+	labels := metrics.Labels{"task": "9211", "engine": "mysql"}
+	t.Cleanup(func() { metrics.Default.Forget(labels) })
+	tasks := []config.SyncConfig{{ID: 9211, Enable: true, Type: "mysql", TaskName: "ledger"}}
+
+	// played has the task stop three times, twenty minutes apart, with Slack down
+	// at the third, and returns a check with no further stop.
+	played := func(n *recordingNotifier, log *logrus.Logger) (check func(after time.Duration)) {
+		falls, last, now := map[string]*fallRecord{}, map[string]time.Time{}, time.Now()
+		look := func(after time.Duration) {
+			now = now.Add(after)
+			metrics.SetTaskUp(labels, true)
+			checkFalling(context.Background(), n, log, tasks, last, falls, now)
+		}
+		look(0)
+		for range fallsBeforeAlert {
+			metrics.CountRestart(labels)
+			n.err = errors.New("slack is down")
+			look(20 * time.Minute)
+		}
+		return look
+	}
+
+	t.Run("back a few minutes later", func(t *testing.T) {
+		var out bytes.Buffer
+		log := quiet()
+		log.SetOutput(&out)
+		n := &recordingNotifier{configured: true}
+		check := played(n, log)
+		check(lagCheckInterval)
+
+		n.err, n.messages = nil, nil
+		for range 30 {
+			check(lagCheckInterval)
+		}
+		if len(n.messages) != 1 || !strings.Contains(n.messages[0], "keeps stopping: 3 times in the last 42 minutes") {
+			t.Errorf("said %q, want the one report that was not taken", n.messages)
+		}
+		if n := strings.Count(out.String(), "Replication keeps stopping"); n != 1 {
+			t.Errorf("the log holds the report %d times, want once", n)
+		}
+	})
+
+	t.Run("back when it is long over", func(t *testing.T) {
+		n := &recordingNotifier{configured: true}
+		check := played(n, quiet())
+		check(fallWindow)
+
+		n.err, n.messages = nil, nil
+		check(lagCheckInterval)
+		if len(n.messages) != 0 {
+			t.Errorf("said %q about stops from before the window", n.messages)
+		}
+	})
 }
 
 // silentFor records a task that is running, is not behind, and last heard from
