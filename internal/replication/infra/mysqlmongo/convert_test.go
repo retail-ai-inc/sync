@@ -260,6 +260,8 @@ func TestMaskingAColumnMasksItsRawCompanionToo(t *testing.T) {
 func TestAFieldSecurityRuleThatCannotBeHonouredIsRefused(t *testing.T) {
 	for name, field := range map[string]string{
 		"the key itself": "Id", "no such column": "Amuont", "a path into a column": "Amount.value",
+		// Documents are not addressed by it, but the copy's progress holds it.
+		"the rest of the primary key": "BookedOn",
 	} {
 		t.Run(name, func(t *testing.T) {
 			if _, err := shapeOf(ledgerLines(), rule(field)); !errors.Is(err, domain.ErrUnrecoverable) {
@@ -288,6 +290,7 @@ func TestAnEncryptedColumnDecryptsToTheValueMySQLHolds(t *testing.T) {
 	}
 
 	table := ledgerLines()
+	table.PKColumns = []int{0} // no column of the key may be protected
 	table.AddColumn("OpenedAt", "datetime", "", "")
 	table.AddColumn("Seal", "varbinary(8)", "", "")
 	row := []interface{}{uint64(1), int64(2), "-1.5000", "2026-01-02", "2026-01-02 03:04:05.123456",

@@ -2,6 +2,7 @@ package mysqlmongo
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -93,7 +94,7 @@ func shapeOf(table *schema.Table, policy security.TableSecurity) (*shape, error)
 		return nil, domain.Unrecoverable("%s has no primary key, so its rows cannot be matched "+
 			"to documents", s.name)
 	}
-	if err := s.secure(); err != nil {
+	if err := s.secure(table.PKColumns); err != nil {
 		return nil, err
 	}
 	return s, nil
@@ -139,7 +140,7 @@ func (s *shape) kindFor(name string) string {
 
 // secure marks the columns the task's field security covers, refusing a rule
 // that could not be honoured.
-func (s *shape) secure() error {
+func (s *shape) secure(primaryKey []int) error {
 	if !s.policy.SecurityEnabled {
 		return nil
 	}
@@ -155,12 +156,17 @@ func (s *shape) secure() error {
 			}
 			found = true
 			s.columns[i].secured = true
-			for _, k := range s.identity {
-				if k == i {
-					return domain.Unrecoverable("%s.%s is to be %s and is also what a row's "+
-						"document is found by, so no change could be matched to its document",
-						s.name, rule.Field, rule.SecurityType)
-				}
+			if slices.Contains(s.identity, i) {
+				return domain.Unrecoverable("%s.%s is to be %s and is also what a row's "+
+					"document is found by, so no change could be matched to its document",
+					s.name, rule.Field, rule.SecurityType)
+			}
+			if slices.Contains(primaryKey, i) {
+				// See tableProgress.After. A key that is stored in another form is
+				// none the source could be asked to go on from.
+				return domain.Unrecoverable("%s.%s is to be %s and is part of the primary key, "+
+					"which the first copy keeps in MongoDB as it is to go on from after a stop",
+					s.name, rule.Field, rule.SecurityType)
 			}
 		}
 		if !found {

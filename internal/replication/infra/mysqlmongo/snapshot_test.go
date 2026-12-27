@@ -100,3 +100,33 @@ func TestAMappingThisWouldOnlyPartlyCarryOutIsRefused(t *testing.T) {
 		t.Errorf("err = %v, want a connection with no database refused", err)
 	}
 }
+
+// A rule without its type used to be passed over, and the column was copied in
+// clear while the task said it was protected.
+func TestAnIncompleteFieldSecurityRuleIsRefused(t *testing.T) {
+	mapping := func(enabled bool, rule interface{}) []config.DatabaseMapping {
+		return []config.DatabaseMapping{{Tables: []config.TableMapping{{
+			SourceTable: "a", SecurityEnabled: enabled, FieldSecurity: []interface{}{
+				map[string]interface{}{"field": "Email", "securityType": "masked"}, rule},
+		}}}}
+	}
+	for name, rule := range map[string]interface{}{
+		"no type":        map[string]interface{}{"field": "Phone"},
+		"an empty type":  map[string]interface{}{"field": "Phone", "securityType": ""},
+		"no column":      map[string]interface{}{"securityType": "encrypted"},
+		"no rule at all": "Phone",
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := checkMappings(mapping(true, rule), "shop", "archive"); !errors.Is(err, domain.ErrUnrecoverable) {
+				t.Errorf("err = %v, want it refused", err)
+			}
+			if err := checkMappings(mapping(false, rule), "shop", "archive"); err != nil {
+				t.Errorf("err = %v, want rules that are switched off left alone", err)
+			}
+		})
+	}
+	whole := map[string]interface{}{"field": "Phone", "securityType": "encrypted"}
+	if err := checkMappings(mapping(true, whole), "shop", "archive"); err != nil {
+		t.Errorf("err = %v, want whole rules accepted", err)
+	}
+}

@@ -745,6 +745,25 @@ func TestARefusedRowIsReportedWithoutItsValues(t *testing.T) {
 	}
 }
 
+// The first copy keeps the key of the last row it wrote in MongoDB, as it is, to
+// go on from after a stop. A rule for such a column could not be kept there.
+func TestAProtectedKeyColumnIsRefusedBeforeAnythingIsWritten(t *testing.T) {
+	p := newPair(t, ledger, nil)
+	p.insert(t, "2026-01-01", 1, 3)
+	p.cfg.Mappings[0].Tables[0].SecurityEnabled = true
+	p.cfg.Mappings[0].Tables[0].FieldSecurity = []interface{}{
+		map[string]interface{}{"field": "BookedOn", "securityType": "masked"}}
+
+	if err := p.refusal(t); !strings.Contains(err.Error(), "BookedOn") || !strings.Contains(err.Error(), "primary key") {
+		t.Errorf("err = %v, want the column named", err)
+	}
+	for _, name := range []string{p.table, "_sync_checkpoint"} {
+		if n, err := p.target.Collection(name).CountDocuments(context.Background(), bson.M{}); err != nil || n != 0 {
+			t.Errorf("%s holds %d documents (%v), want none", name, n, err)
+		}
+	}
+}
+
 func TestATargetThatIsNotReadyIsRefused(t *testing.T) {
 	t.Run("no collection", func(t *testing.T) {
 		p := newPair(t, ledger, nil)

@@ -45,6 +45,9 @@ func checkMappings(mappings []config.DatabaseMapping, sourceDB, targetDB string)
 					"receive it", table.SourceTable)
 			}
 			seen[source] = true
+			if err := checkRules(table); err != nil {
+				return err
+			}
 
 			target := targetOf(table)
 			if other, taken := written[target]; taken {
@@ -58,6 +61,26 @@ func checkMappings(mappings []config.DatabaseMapping, sourceDB, targetDB string)
 	if len(seen) == 0 {
 		return domain.Unrecoverable("the task lists no tables. A MySQL to MongoDB task has to " +
 			"name them, because each one's collection has to exist with its indexes first")
+	}
+	return nil
+}
+
+// checkRules refuses a field security rule that leaves out its column or its
+// type. What reads the rules passes over such a one, and the column it was
+// written for would be copied as it is while the task says it is protected.
+func checkRules(table config.TableMapping) error {
+	if !table.SecurityEnabled {
+		return nil
+	}
+	for _, raw := range table.FieldSecurity {
+		rule, _ := raw.(map[string]interface{})
+		field, _ := rule["field"].(string)
+		kind, _ := rule["securityType"].(string)
+		if strings.TrimSpace(field) == "" || strings.TrimSpace(kind) == "" {
+			return domain.Unrecoverable("a field security rule of %s names the column %q and the "+
+				"type %q. It needs both, the type being %q or %q", table.SourceTable, field, kind,
+				masked, encrypted)
+		}
 	}
 	return nil
 }
