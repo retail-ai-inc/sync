@@ -122,7 +122,7 @@ WHERE constraint_schema = ? AND table_name = ?`, table.Schema, table.Name)
 		if err := rows.Scan(&name, &onUpdate, &onDelete); err != nil {
 			return fmt.Errorf("list the foreign keys of %s: %w", table, err)
 		}
-		if changes(onUpdate) || (changes(onDelete) && !(onDelete == "CASCADE" && keepsDeleted)) {
+		if changes(onUpdate) || (changes(onDelete) && (onDelete != "CASCADE" || !keepsDeleted)) {
 			return domain.Unrecoverable("the foreign key %s of %s changes its rows when the parent "+
 				"changes (ON UPDATE %s, ON DELETE %s). MySQL does not write those changes to the "+
 				"binlog, so they would never reach the documents. Make it RESTRICT and change the "+
