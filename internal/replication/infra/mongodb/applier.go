@@ -53,8 +53,8 @@ type Applier struct {
 	NoTransaction bool
 
 	// Fence, when set, is asked first thing inside every transaction whether this
-	// process may still write, and what it reads there is of the same moment as
-	// the writes. Nil asks nothing.
+	// process may still write, and its answer holds until that is over. Nil asks
+	// nothing.
 	Fence func(ctx context.Context) error
 
 	// Name says which row or document a change is about, for the error when the

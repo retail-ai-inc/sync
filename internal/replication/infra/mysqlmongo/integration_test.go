@@ -460,7 +460,7 @@ func TestAnInterruptedCopyResumesWithoutLosingWhatChangedMeanwhile(t *testing.T)
 // ones and the other way round; the larger size takes more than one
 // transaction for a batch.
 func TestACopyOverDocumentsAlreadyThereBringsThemUpToDate(t *testing.T) {
-	for _, size := range []struct{ batch, rows int }{{25, 150}, {2 * overwriteRows, 3 * overwriteRows}} {
+	for _, size := range []struct{ batch, rows int }{{25, 150}, {2 * copyRows, 3 * copyRows}} {
 		t.Run(fmt.Sprintf("%d rows in batches of %d", size.rows, size.batch), func(t *testing.T) {
 			smallCopies(t, size.batch)
 			p := newPair(t, ledger, ledgerValidator)

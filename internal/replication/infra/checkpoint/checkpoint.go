@@ -203,6 +203,20 @@ func (s *MongoStore) SaveIn(ctx context.Context, key, payload string) error {
 	return s.Save(ctx, key, payload)
 }
 
+// Touch reports whether a key holds a payload, and writes to the record if it
+// does, without changing the payload. In a transaction that keeps everybody else
+// from writing there until it is over.
+func (s *MongoStore) Touch(ctx context.Context, key, payload string) (bool, error) {
+	result, err := s.Database.Collection(tableName).UpdateOne(ctx,
+		bson.M{"_id": s.id(key), "payload": payload},
+		// A number that grows: to write what is there already is no write.
+		bson.M{"$inc": bson.M{"touched": 1}})
+	if err != nil {
+		return false, fmt.Errorf("write %s: %w", tableName, err)
+	}
+	return result.MatchedCount > 0, nil
+}
+
 type RedisStore struct {
 	Client goredis.UniversalClient
 	TaskID int

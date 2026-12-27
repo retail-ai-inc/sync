@@ -130,3 +130,24 @@ func TestAnIncompleteFieldSecurityRuleIsRefused(t *testing.T) {
 		t.Errorf("err = %v, want whole rules accepted", err)
 	}
 }
+
+func TestATransactionOfTheCopyIsBoundedByRowsAndBySize(t *testing.T) {
+	for _, tt := range []struct {
+		name             string
+		rows, each, want int
+	}{
+		{"short rows", 3 * copyRows, 300, copyRows},
+		{"fewer than fit", 10, 300, 10},
+		{"exactly as many as fit", 16, 1 << 20, 16},
+		{"long rows", 60, 1 << 20, 16},
+		{"one that is longer by itself", 2, copyBytes + 1, 1},
+	} {
+		events := make([]*domain.Event, tt.rows)
+		for i := range events {
+			events[i] = &domain.Event{Bytes: tt.each}
+		}
+		if got := fitting(events); got != tt.want {
+			t.Errorf("%s: %d in one transaction, want %d", tt.name, got, tt.want)
+		}
+	}
+}

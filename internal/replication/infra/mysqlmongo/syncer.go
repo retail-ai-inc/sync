@@ -113,7 +113,7 @@ func (s *Syncer) Start(ctx context.Context) error {
 		return err
 	}
 	defer run.end(nil)
-	position, err := store.Load(ctx, "")
+	position, err := run.Load(ctx, "")
 	if err != nil {
 		return fmt.Errorf("read the stored position: %w", err)
 	}
@@ -121,13 +121,13 @@ func (s *Syncer) Start(ctx context.Context) error {
 		return err
 	}
 	go run.watchSource(ctx, source, s.logger, sourceCheckEvery)
-	if err := forgetFinishedCopy(ctx, store); err != nil {
+	if err := forgetFinishedCopy(ctx, run); err != nil {
 		return err
 	}
 
 	snapshotter := &Snapshotter{
 		Config: asSource, Source: source, Target: target, Tables: tables,
-		Progress: store, Logger: s.logger, Labels: labels, Fence: run.mine,
+		Progress: run, Logger: s.logger, Labels: labels, Fence: run.mine,
 	}
 	if err := snapshotter.loadCopied(ctx); err != nil {
 		return err
@@ -157,14 +157,14 @@ func (s *Syncer) Start(ctx context.Context) error {
 			Client:         client,
 			TargetDatabase: targetDB,
 			Mappings:       s.cfg.Mappings,
-			Checkpoints:    store,
+			Checkpoints:    store, // in the transaction that asks the fence
 			Logger:         s.logger,
 			Labels:         labels,
 			Fence:          run.mine,
 			Name:           rowOf,
 		}},
 		Snapshotter: snapshotter,
-		Checkpoints: store,
+		Checkpoints: run,
 		Opts: pipeline.Options{
 			// In the order the binlog held them, for the reason the MySQL engine gives.
 			StreamOrder: true,
@@ -183,7 +183,7 @@ func (s *Syncer) Start(ctx context.Context) error {
 // that, and a stop between the two would start the copy over. Left for good, it
 // would send a task whose position was cleared, to have it copied again, back to
 // the old copy's.
-func forgetFinishedCopy(ctx context.Context, store *checkpoint.MongoStore) error {
+func forgetFinishedCopy(ctx context.Context, store pipeline.Checkpoints) error {
 	position, err := store.Load(ctx, "")
 	if err != nil {
 		return fmt.Errorf("read the stored position: %w", err)

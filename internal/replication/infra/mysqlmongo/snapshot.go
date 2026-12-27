@@ -51,7 +51,8 @@ type Snapshotter struct {
 	Logger   logrus.FieldLogger
 	Labels   metrics.Labels
 
-	// Fence reports whether this process may still write; see run.go.
+	// Fence is asked first thing inside every transaction whether this process may
+	// still write; see run.go.
 	Fence func(ctx context.Context) error
 
 	state copyState
@@ -264,8 +265,8 @@ func (s *Snapshotter) copyTable(ctx context.Context, table sourceTable, progress
 
 // write puts one batch on the target.
 //
-// As plain inserts while the documents are new, which a server takes several
-// times faster than as many upserts and which is all a first copy into an empty
+// As inserts while the documents are new, which a server takes several times
+// faster than as many upserts and which is all a first copy into an empty
 // collection needs. A batch that meets a document already there is written as
 // upserts, and so are the ones after it until one turns out to be all new: a
 // batch repeated after an interruption is a single one, but a table copied
@@ -273,13 +274,8 @@ func (s *Snapshotter) copyTable(ctx context.Context, table sourceTable, progress
 // would have every row refused before it was written. The unique index the
 // preflight insists on is what makes the difference visible.
 func (s *Snapshotter) write(ctx context.Context, table sourceTable, rows [][]interface{}) error {
-	// A process that was suspended while another took its place would otherwise
-	// come back and write the rows it read before that over newer ones.
-	if err := s.fence(ctx); err != nil {
-		return err
-	}
 	ns := domain.Namespace{DB: table.table.Schema, Object: table.table.Name}
-	documents := make([]interface{}, 0, len(rows))
+	inserts := make([]mongo.WriteModel, 0, len(rows))
 	upserts := make([]mongo.WriteModel, 0, len(rows))
 	events := make([]*domain.Event, 0, len(rows))
 	for _, row := range rows {
@@ -288,22 +284,19 @@ func (s *Snapshotter) write(ctx context.Context, table sourceTable, rows [][]int
 			return err
 		}
 		model := event.Payload.(*mongo.ReplaceOneModel)
-		documents = append(documents, model.Replacement)
+		inserts = append(inserts, mongo.NewInsertOneModel().SetDocument(model.Replacement))
 		upserts = append(upserts, model)
 		events = append(events, event)
 	}
 
 	var err error
 	if !s.overwriting {
-		collection := s.Target.Collection(table.target,
-			options.Collection().SetWriteConcern(writeconcern.Majority()))
-		_, err = collection.InsertMany(ctx, documents, options.InsertMany().SetOrdered(false))
-		err = mongodb.WithoutValues(err, events, rowOf)
+		_, err = s.send(ctx, table.target, inserts, events)
 		s.overwriting = mongo.IsDuplicateKeyError(err)
 	}
 	if s.overwriting {
 		var created int64
-		created, err = s.overwrite(ctx, table.target, upserts, events)
+		created, err = s.send(ctx, table.target, upserts, events)
 		s.overwriting = err != nil || created < int64(len(rows))
 	}
 	if err != nil {
@@ -316,15 +309,36 @@ func (s *Snapshotter) write(ctx context.Context, table sourceTable, rows [][]int
 	return nil
 }
 
-// overwriteRows bounds one transaction, whatever size of batch is configured.
-const overwriteRows = 1000
+// copyRows and copyBytes bound one transaction, whatever size of batch is
+// configured. All of it stays in the server's cache until it is over, and in one
+// that takes the driver several messages a duplicate cannot be told from an error
+// that passes.
+const (
+	copyRows  = 1000
+	copyBytes = 16 << 20
+)
 
-// overwrite replaces documents by their key, creating those that are missing,
-// and reports how many it created.
+// fitting is how many of the changes go into one transaction.
+func fitting(events []*domain.Event) int {
+	size := 0
+	for i, event := range events {
+		size += event.Bytes
+		if i == copyRows || i > 0 && size > copyBytes {
+			return i
+		}
+	}
+	return len(events)
+}
+
+// send writes the documents of a batch, and reports how many of the upserts
+// among them created one.
 //
-// In transactions, for speed and not for atomicity: a transaction is logged and
-// acknowledged once, and separate upserts once each.
-func (s *Snapshotter) overwrite(ctx context.Context, target string, upserts []mongo.WriteModel,
+// In transactions, each of which asks the fence: a process that was suspended
+// while another took its place would otherwise come back and write the rows it
+// read before that. Upserts are faster for it, being logged and acknowledged
+// together. Inserts are not, and on a sharded cluster, where the fence's record
+// is on another shard than the rows, they take up to twice as long.
+func (s *Snapshotter) send(ctx context.Context, target string, writes []mongo.WriteModel,
 	events []*domain.Event) (int64, error) {
 
 	session, err := s.Target.Client().StartSession()
@@ -334,19 +348,20 @@ func (s *Snapshotter) overwrite(ctx context.Context, target string, upserts []mo
 	defer session.EndSession(ctx)
 
 	var created int64
-	done := 0
-	for chunk := range slices.Chunk(upserts, overwriteRows) {
+	for len(writes) > 0 {
+		fit := fitting(events)
 		result, err := session.WithTransaction(ctx, func(sc context.Context) (interface{}, error) {
 			if err := s.fence(sc); err != nil {
 				return nil, err
 			}
-			return s.Target.Collection(target).BulkWrite(sc, chunk, options.BulkWrite().SetOrdered(false))
+			// In no order, or the rows of a collection sharded by hash go one by one.
+			return s.Target.Collection(target).BulkWrite(sc, writes[:fit], options.BulkWrite().SetOrdered(false))
 		}, options.Transaction().SetWriteConcern(writeconcern.Majority()))
 		if err != nil {
-			return created, mongodb.WithoutValues(err, events[done:], rowOf)
+			return created, mongodb.WithoutValues(err, events, rowOf)
 		}
 		created += result.(*mongo.BulkWriteResult).UpsertedCount
-		done += len(chunk)
+		writes, events = writes[fit:], events[fit:]
 	}
 	return created, nil
 }

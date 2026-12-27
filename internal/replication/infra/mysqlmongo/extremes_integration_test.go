@@ -6,15 +6,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/sirupsen/logrus"
 	"go.mongodb.org/mongo-driver/v2/bson"
 
+	"github.com/retail-ai-inc/sync/internal/replication/domain"
 	"github.com/retail-ai-inc/sync/internal/replication/infra/checkpoint"
+	"github.com/retail-ai-inc/sync/internal/replication/infra/mongodb"
 	"github.com/retail-ai-inc/sync/test/harness"
 )
 
@@ -39,6 +41,51 @@ func (p *pair) started(t *testing.T) (said *lines, stop func()) {
 		return err
 	})
 	return said, stop
+}
+
+// once runs the task a single time, and reports what it says and how it ends.
+func (p *pair) once(t *testing.T) (said *lines, ended <-chan error) {
+	t.Helper()
+
+	said = &lines{}
+	logger := logrus.New()
+	logger.SetOutput(said)
+	ctx, cancel := context.WithCancel(context.Background())
+	result, over := make(chan error, 1), make(chan struct{})
+	go func() {
+		defer close(over)
+		result <- NewSyncer(p.cfg, logger).Start(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-over
+	})
+	return said, result
+}
+
+// recorded is what is stored for the task under a key.
+func (p *pair) recorded(t *testing.T, key string) string {
+	t.Helper()
+
+	payload, err := p.store().Load(context.Background(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return payload
+}
+
+// endsReplaced waits for a run to end because another one has taken its task.
+func endsReplaced(t *testing.T, ended <-chan error) {
+	t.Helper()
+
+	select {
+	case err := <-ended:
+		if !errors.Is(err, errReplaced) {
+			t.Errorf("err = %v, want it to say it was replaced", err)
+		}
+	case <-time.After(converges):
+		t.Fatal("the run that was replaced goes on")
+	}
 }
 
 // session runs statements on one connection of their own.
@@ -148,28 +195,250 @@ func TestASourceTransactionLargerThanOneOnTheTargetArrivesWhole(t *testing.T) {
 func TestAProcessThatWasReplacedStopsWriting(t *testing.T) {
 	p := newPair(t, ledger, ledgerValidator)
 	p.insert(t, "2026-01-01", 1, 10)
-	quiet := logrus.New()
-	quiet.SetOutput(io.Discard)
-	ended := make(chan error, 1)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go func() { ended <- NewSyncer(p.cfg, quiet).Start(ctx) }()
+	_, ended := p.once(t)
 	p.eventuallyMatches(t)
 	time.Sleep(time.Second)
 
 	p.keepRunning(t)
 	time.Sleep(2 * time.Second)
 	p.insert(t, "2026-01-02", 11, 10)
-	select {
-	case err := <-ended:
-		if !errors.Is(err, errReplaced) {
-			t.Errorf("err = %v, want it to say it was replaced", err)
-		}
-	case <-time.After(converges):
-		t.Fatal("both are still writing")
-	}
+	endsReplaced(t, ended)
 	p.settle(t, "Id > 0")
 	p.eventuallyMatches(t)
+}
+
+// How far a run has got is recorded where the next one looks for it. A run that
+// has been replaced must not write there either, and finds out by trying to.
+func TestOnlyTheRunThatHasTheTaskRecordsItsProgress(t *testing.T) {
+	ctx := context.Background()
+	p := newPair(t, ledger, nil)
+	alive, replaced, err := takeOver(ctx, p.store())
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := []string{"", copyKey, copiedKey}
+	for _, key := range keys {
+		if err := replaced.Save(alive, key, "of the first"); err != nil {
+			t.Fatalf("the run that has the task could not record %q: %v", key, err)
+		}
+		if got := p.recorded(t, key); got != "of the first" {
+			t.Errorf("%q reads %q, want what was recorded", key, got)
+		}
+	}
+
+	_, next, err := takeOver(ctx, p.store())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range keys {
+		if err := next.Save(ctx, key, "of the next"); err != nil {
+			t.Fatal(err)
+		}
+		// Without the cancellation its context has from the first refusal on.
+		if err := replaced.Save(ctx, key, "of the first, later"); !errors.Is(err, errReplaced) {
+			t.Errorf("recording %q gave %v, want the run told that it was replaced", key, err)
+		}
+		if got := p.recorded(t, key); got != "of the next" {
+			t.Errorf("%q reads %q, want what the next run recorded", key, got)
+		}
+	}
+	if !errors.Is(replaced.why(alive.Err()), errReplaced) {
+		t.Errorf("the replaced run ended with %v", context.Cause(alive))
+	}
+}
+
+// A run that takes a task over waits for what the one before is writing, and finds
+// all of it. From then on the one before writes nothing.
+func TestATakeOverWaitsForWhatIsBeingWritten(t *testing.T) {
+	ctx := context.Background()
+	type writer func(p *pair, table sourceTable, rows [][]interface{}, fence func(context.Context) error) error
+	copied := func(again bool) writer {
+		return func(p *pair, table sourceTable, rows [][]interface{}, fence func(context.Context) error) error {
+			return (&Snapshotter{Target: p.target, Fence: fence, overwriting: again}).write(ctx, table, rows)
+		}
+	}
+	streamed := func(position string) writer {
+		return func(p *pair, table sourceTable, rows [][]interface{}, fence func(context.Context) error) error {
+			ns := domain.Namespace{DB: sourceDB, Object: p.table}
+			events := make([]*domain.Event, len(rows))
+			for i, row := range rows {
+				var err error
+				if events[i], err = table.shape.replace(ns, domain.OpInsert, row); err != nil {
+					return err
+				}
+			}
+			_, err := (&mongodb.Applier{Client: p.target.Client(), TargetDatabase: p.target.Name(),
+				Mappings: p.cfg.Mappings, Checkpoints: p.store(), Fence: fence}).
+				Apply(ctx, [][]*domain.Event{events}, domain.Position{Payload: position})
+			return err
+		}
+	}
+	for name, tt := range map[string]struct {
+		write    writer
+		position string
+	}{
+		"the first copy":                 {copied(false), ""},
+		"a copy over the same rows":      {copied(true), ""},
+		"changes and the first position": {streamed("further on"), "further on"},
+		"a part of a large transaction":  {streamed(""), ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := newPair(t, ledger, nil)
+			p.insert(t, "2026-01-01", 1, 10)
+			tables, err := describeTables(ctx, p.source, sourceDB, p.cfg.Mappings)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rows, err := readBatch(ctx, p.source, tables[0].table, "", nil, 100)
+			if err != nil || len(rows) != 10 {
+				t.Fatalf("read %d rows (%v)", len(rows), err)
+			}
+			_, before, err := takeOver(ctx, p.store())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := before.mine(ctx); err != nil { // so that the next is not the first
+				t.Fatal(err)
+			}
+
+			type finding struct {
+				rows     int64
+				position string
+				err      error
+			}
+			found := make(chan finding, 1)
+			another := sync.OnceFunc(func() {
+				go func() {
+					var f finding
+					var next *run
+					if _, next, f.err = takeOver(ctx, p.store()); f.err == nil {
+						if f.position, f.err = next.Load(ctx, ""); f.err == nil {
+							f.rows, f.err = p.collection.CountDocuments(ctx, bson.D{})
+						}
+					}
+					found <- f
+				}()
+				time.Sleep(300 * time.Millisecond) // it would have begun by then
+			})
+			asked := false
+			if err := tt.write(p, tables[0], rows, func(sc context.Context) error {
+				if err := before.mine(sc); err != nil {
+					return err
+				}
+				asked = true
+				another()
+				return nil
+			}); err != nil || !asked {
+				t.Fatalf("asked whether it may write: %v, and the write gave %v", asked, err)
+			}
+			if got, want := <-found, (finding{rows: 10, position: tt.position}); got != want {
+				t.Errorf("the next run found %+v, want %+v", got, want)
+			}
+			if err := tt.write(p, tables[0], rows, before.mine); !errors.Is(err, errReplaced) {
+				t.Errorf("writing after that gave %v, want the run told that it was replaced", err)
+			}
+		})
+	}
+}
+
+// In one transaction these would not fit into the cache of a small server. Nor
+// would the second round end: the driver sends that much in several messages, and
+// then takes the refusal of a row that is there for an error that passes.
+func TestLongRowsAreCopiedInSeveralTransactions(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	p := newPair(t, "CREATE TABLE %s (Id int NOT NULL AUTO_INCREMENT PRIMARY KEY, Body longtext NOT NULL)", nil)
+	tables, err := describeTables(ctx, p.source, sourceDB, p.cfg.Mappings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, body := make([][]interface{}, 60), []byte(strings.Repeat("x", 1<<20))
+	for i := range rows {
+		rows[i] = []interface{}{int64(i + 1), body}
+	}
+
+	transactions := 0
+	snapshotter := &Snapshotter{Target: p.target, Fence: func(context.Context) error { transactions++; return nil }}
+	for _, round := range []string{"new rows", "the same again"} {
+		if err := snapshotter.write(ctx, tables[0], rows); err != nil {
+			t.Fatalf("%s: %v", round, err)
+		}
+		if n, err := p.collection.CountDocuments(ctx, bson.D{}); err != nil || n != int64(len(rows)) {
+			t.Errorf("%s: %d documents (%v), want %d", round, n, err, len(rows))
+		}
+	}
+	// Four each time, and one that found the first row there.
+	if transactions != 9 {
+		t.Errorf("%d transactions, want 9", transactions)
+	}
+}
+
+// Neither has rows to write, whose transaction would tell it: a source where
+// only other tables change, and a first copy of a table that is empty.
+func TestAProcessThatWasReplacedEndsWithoutARowToWrite(t *testing.T) {
+	t.Run("following the source", func(t *testing.T) {
+		p := newPair(t, ledger, ledgerValidator)
+		other := p.table + "_other"
+		p.exec(t, "CREATE TABLE "+other+" (Id int PRIMARY KEY)")
+		t.Cleanup(func() { _, _ = p.source.Exec("DROP TABLE IF EXISTS " + other) })
+		p.insert(t, "2026-01-01", 1, 10)
+		_, ended := p.once(t)
+		p.eventuallyMatches(t)
+
+		first := p.recorded(t, runKey)
+		p.keepRunning(t)
+		harness.Eventually(t, converges, func() error {
+			if p.recorded(t, runKey) == first {
+				return errors.New("no other run has taken the task over yet")
+			}
+			return nil
+		})
+		p.exec(t, "INSERT INTO "+other+" VALUES (1)")
+		endsReplaced(t, ended)
+	})
+
+	t.Run("copying", func(t *testing.T) {
+		ctx := context.Background()
+		p := newPair(t, ledger, nil)
+		lock, err := p.source.Conn(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lock.Close()
+		if _, err := lock.ExecContext(ctx, "LOCK TABLES "+p.table+" WRITE"); err != nil {
+			t.Fatal(err)
+		}
+		said, ended := p.once(t)
+		harness.Eventually(t, converges, func() error {
+			var waiting int
+			err := p.source.QueryRow("SELECT COUNT(*) FROM information_schema.processlist WHERE state = " +
+				"'Waiting for table metadata lock' AND info LIKE '%FROM%" + p.table + "%LIMIT%'").Scan(&waiting)
+			if err == nil && waiting == 0 {
+				err = errors.New("the copy has not come to the table yet")
+			}
+			return err
+		})
+		before := p.recorded(t, copyKey)
+		if before == "" {
+			t.Fatal("the copy began without recording it")
+		}
+
+		if _, _, err := takeOver(ctx, p.store()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := lock.ExecContext(ctx, "UNLOCK TABLES"); err != nil {
+			t.Fatal(err)
+		}
+		endsReplaced(t, ended)
+		for key, want := range map[string]string{"": "", copyKey: before, copiedKey: ""} {
+			if got := p.recorded(t, key); got != want {
+				t.Errorf("%q reads %q, want %q, as the next run found it", key, got, want)
+			}
+		}
+		if said.has("Copied") {
+			t.Error("a run that was replaced said that the table is copied")
+		}
+	})
 }
 
 // Each of these is refused with the documents as they were.

@@ -10,6 +10,9 @@ import (
 	"time"
 
 	"github.com/sirupsen/logrus"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
+	"go.mongodb.org/mongo-driver/v2/mongo/readconcern"
+	"go.mongodb.org/mongo-driver/v2/mongo/writeconcern"
 
 	"github.com/retail-ai-inc/sync/internal/platform/resilience"
 	"github.com/retail-ai-inc/sync/internal/replication/domain"
@@ -27,8 +30,9 @@ const runKey = "run"
 // than that is replaced, and knows nothing of it when it wakes: both then wrote,
 // each at its own place in the binlog, and an old row could land on a newer one
 // after the only process that would have corrected it had gone past. So each
-// start puts its name beside the position, and every transaction looks for its
-// own name first.
+// start puts its name beside the position, and whatever a run writes, it writes
+// in transactions that begin with mine. That goes for a position on its own as
+// well: a run is where its task keeps how far it has got, see Save.
 type run struct {
 	store *checkpoint.MongoStore
 	name  string
@@ -40,6 +44,7 @@ var errReplaced = errors.New("another process has taken this task over, so this 
 
 func takeOver(ctx context.Context, store *checkpoint.MongoStore) (context.Context, *run, error) {
 	r := &run{store: store, name: rand.Text()}
+	// This waits for the transactions of the run before to end, see mine.
 	if err := store.Save(ctx, runKey, r.name); err != nil {
 		return nil, nil, err
 	}
@@ -48,16 +53,47 @@ func takeOver(ctx context.Context, store *checkpoint.MongoStore) (context.Contex
 }
 
 // mine reports whether this run still owns the target, and ends it if not.
+//
+// It writes to the record a run that takes over writes to, so the two cannot
+// both go on: the next run begins once every transaction that has asked is over,
+// and one that asks after that is refused. Only read, the name would still be
+// this run's in a transaction that was open meanwhile, and what that commits
+// later, old rows or an old position, nobody would correct.
 func (r *run) mine(ctx context.Context) error {
-	name, err := r.store.Load(ctx, runKey)
+	owned, err := r.store.Touch(ctx, runKey, r.name)
 	if err != nil {
 		return err
 	}
-	if name != r.name {
+	if !owned {
 		r.end(errReplaced)
 		return errReplaced
 	}
 	return nil
+}
+
+// Load reads what a run of this task has recorded, this one or one before it.
+func (r *run) Load(ctx context.Context, key string) (string, error) { return r.store.Load(ctx, key) }
+
+// Save records how far this run has got, where no rows carry that in their own
+// transaction: during the first copy, and past changes that are none of this
+// task's. A run that has been replaced records nothing, or the one that replaced
+// it would go on from a place it had long left behind.
+func (r *run) Save(ctx context.Context, key, payload string) error {
+	session, err := r.store.Database.Client().StartSession()
+	if err != nil {
+		return fmt.Errorf("start a session: %w", err)
+	}
+	defer session.EndSession(ctx)
+
+	_, err = session.WithTransaction(ctx, func(sc context.Context) (interface{}, error) {
+		if err := r.mine(sc); err != nil {
+			return nil, err
+		}
+		return nil, r.store.SaveIn(sc, key, payload)
+	}, options.Transaction().
+		SetReadConcern(readconcern.Snapshot()).
+		SetWriteConcern(writeconcern.Majority()))
+	return err
 }
 
 // why gives what ended the run in place of the cancellation it caused.
