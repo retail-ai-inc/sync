@@ -45,6 +45,11 @@ func TestARefusedWriteIsToldWithoutItsValues(t *testing.T) {
 		{"one met while a document was changed", `Plan executor error during update :: caused by :: E11000 duplicate key error collection: shop.users index: Email_1 dup key: { Email: "taro@example.com" }`, "", 11000,
 			"Plan executor error during update :: caused by :: E11000 duplicate key error collection: shop.users index: Email_1 (code 11000)"},
 		{"a value that reads like one", `bad value: "E11000 duplicate key error taro@example.com dup key:"`, "", 2, "bad value (code 2)"},
+		{"an index with a value twice", `Index build failed: 9a5af338-a79c-436e-b0e6-461b0ed612a9: Collection shop.users ( 1c873d34-9be2-4487-b0b0-1cf0acb0c96e ) :: caused by :: E11000 duplicate key error collection: shop.users index: Email_1 dup key: { Email: "taro@example.com" }`, "", 11000,
+			"Index build failed :: caused by :: E11000 duplicate key error collection: shop.users index: Email_1 (code 11000)"},
+		{"an index that a value does not fit", `Index build failed: 3bfbca45-c36d-4908-a3eb-49b07283a410: Collection shop.users ( 65e74d5c-1a54-4a3b-a03f-289a579713c1 ) :: caused by :: language override unsupported: taro@example.com`, "", 17262,
+			"Index build failed :: caused by :: language override unsupported (code 17262)"},
+		{"a value that reads like that one", `bad value: "Index build failed: a: Collection b ( c ) :: caused by :: taro@example.com"`, "", 2, "bad value (code 2)"},
 		{"a schema", "Document failed validation", `{"failingDocumentId": "taro@example.com", "details": {"operatorName": "$jsonSchema", "schemaRulesNotSatisfied": [
 			{"operatorName": "properties", "propertiesNotSatisfied": [
 				{"propertyName": "Email", "description": "an address", "details": [{"operatorName": "maxLength", "specifiedAs": {"maxLength": 4}, "reason": "specified string length was not satisfied", "consideredValue": "taro@example.com"}]},

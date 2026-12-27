@@ -3,8 +3,10 @@
 package mongodb
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -250,4 +252,46 @@ func TestAWholeDatabaseTaskReportsWhatItCaptures(t *testing.T) {
 		}
 		return fmt.Errorf("%s{%s} was never recorded", metrics.CapturedTables, labels.Key())
 	})
+}
+
+// A unique index the documents do not allow is refused with the values two of
+// them share, and the refusal is logged.
+func TestAnIndexThatCannotBeBuiltIsReportedWithoutTheValues(t *testing.T) {
+	ctx := context.Background()
+	src, tgt := connect(t, harness.MongoSource), connect(t, harness.MongoTarget)
+	name := harness.UniqueName("people")
+	from, to := src.Database(sourceDB).Collection(name), tgt.Database(targetDB).Collection(name)
+	t.Cleanup(func() { _ = from.Drop(ctx); _ = to.Drop(ctx) })
+
+	const private = "private@example.com"
+	if _, err := from.Indexes().CreateOne(ctx, mongo.IndexModel{Keys: bson.D{{Key: "email", Value: 1}},
+		Options: options.Index().SetUnique(true)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := to.InsertMany(ctx, []interface{}{bson.M{"email": private}, bson.M{"email": private}}); err != nil {
+		t.Fatal(err)
+	}
+
+	var logged bytes.Buffer
+	log := logrus.New()
+	log.SetOutput(&logged)
+	copied := (&MongoDBSyncer{logger: log}).copyIndexes(ctx, from, to)
+	streamed := (&Applier{Client: tgt, TargetDatabase: targetDB, Logger: log}).applySchemaChange(ctx,
+		plannedSchemaEvent(t, name, "createIndexes", bson.D{{Key: "indexes", Value: bson.A{bson.D{
+			{Key: "v", Value: 2}, {Key: "key", Value: bson.D{{Key: "email", Value: 1}}},
+			{Key: "name", Value: "email_1"}, {Key: "unique", Value: true}}}}}))
+
+	for what, said := range map[string]string{
+		"the log": logged.String(), "the copy's error": fmt.Sprint(copied), "the stream's error": fmt.Sprint(streamed),
+	} {
+		if strings.Contains(said, private) {
+			t.Errorf("%s holds the value: %s", what, said)
+		}
+		if !strings.Contains(said, "email_1") {
+			t.Errorf("%s does not name the index: %s", what, said)
+		}
+	}
+	if !strings.Contains(logged.String(), "E11000") || !strings.Contains(fmt.Sprint(streamed), "E11000") {
+		t.Errorf("the reason is missing: %s / %v", logged.String(), streamed)
+	}
 }

@@ -1047,6 +1047,7 @@ func permanentApplyFailure(err error) bool {
 	for _, permanent := range []string{
 		"E11000",                    // duplicate key against an index the target holds
 		"E11001",                    // the older spelling of the same thing
+		"CODE 11000)",               // and where only the code is left of the server's words
 		"DOCUMENTVALIDATIONFAILURE", // a validator the target has and the source does not
 		// The same refusal as a bulk write spells it: the server's sentence rather
 		// than the name of its code.

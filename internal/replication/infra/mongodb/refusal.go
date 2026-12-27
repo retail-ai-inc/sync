@@ -157,10 +157,15 @@ var knownSentences = regexp.MustCompile(
 	`(E1100[01] duplicate key error .*?)(?: collation:| dup key:)|` +
 		`(BSONObj size: \d+ \(0x[0-9A-Fa-f]+\) is invalid\. Size must be between 0 and \d+\(\d+MB\))`)
 
+// indexBuild is what the server says before the reason why an index could not be
+// built. It names the build and the collection by numbers, after a colon each.
+var indexBuild = regexp.MustCompile(`Index build failed: \S+: Collection .+? \( \S+ \) :: caused by :: `)
+
 // beforeQuote is a server's sentence up to where it begins to quote. A brace or
 // a bracket opens a document and a quotation mark a text; a colon leads up to
 // one of them, or to the bare value.
 func beforeQuote(message string) string {
+	message = indexBuild.ReplaceAllString(message, "Index build failed :: caused by :: ")
 	starts, ends := -1, 0
 	if at := knownSentences.FindStringSubmatchIndex(message); at != nil {
 		starts, ends = at[0], max(at[3], at[5])

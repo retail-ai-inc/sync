@@ -278,7 +278,8 @@ func (s *MongoDBSyncer) copyIndexes(ctx context.Context, sourceColl, targetColl 
 			if strings.Contains(errC.Error(), "already exists") {
 				indexesSkipped++
 			} else {
-				s.logger.Warnf("[MongoDB] Create index %s fail: %v", name, errC)
+				// Two documents alike in a unique index are named by their values.
+				s.logger.Warnf("[MongoDB] Create index %s fail: %v", name, WithoutValues(errC, nil, nil))
 				failed = append(failed, name)
 			}
 		} else {
