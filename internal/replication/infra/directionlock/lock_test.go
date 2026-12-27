@@ -486,6 +486,73 @@ func TestARunThatWasReplacedLeavesTheClaimToTheNextOne(t *testing.T) {
 	}
 }
 
+// A suspended process can wake at any moment while another one takes its task
+// over, and refreshes its claim. Whoever writes first has the task: a claim that
+// was abandoned when it was read may be live by the time it is written over.
+func TestATaskIsNotTakenFromAProcessThatHasJustWoken(t *testing.T) {
+	for step, wakes := range []string{"before the other looks", "between its two reads",
+		"before it writes", "between its two writes"} {
+		t.Run(wakes, func(t *testing.T) {
+			ctx := context.Background()
+			tokyo, osaka := sqlStore(t), sqlStore(t)
+			tokyo.Address = "tokyo:3306/shop"
+			now := fixedNow
+			suspended := &Guard{TaskID: 1, Source: tokyo, Target: osaka, Owner: "pod-a",
+				Now: func() time.Time { return now }}
+			if err := suspended.Acquire(ctx); err != nil {
+				t.Fatalf("Acquire: %v", err)
+			}
+			now = now.Add(ConcurrentAfter + time.Minute)
+
+			var refreshed error
+			calls := 0
+			wake := func() {
+				if calls == step {
+					refreshed = suspended.Heartbeat(ctx)
+				}
+				calls++
+			}
+			other := &Guard{TaskID: 1, Source: &interruptedStore{tokyo, wake},
+				Target: &interruptedStore{osaka, wake}, Owner: "pod-b", Now: suspended.Now}
+			taken := other.Acquire(ctx)
+
+			holder, loser := suspended, other
+			if step == 3 { // the one place where the other was there first
+				holder, loser = other, suspended
+			}
+			for _, tried := range []struct {
+				who *Guard
+				err error
+			}{{suspended, refreshed}, {other, taken}, {holder, holder.Heartbeat(ctx)}, {loser, loser.Heartbeat(ctx)}} {
+				if tried.who == holder && tried.err != nil || tried.who == loser && !IsConcurrent(tried.err) {
+					t.Errorf("%s got %v, and the task is with %s", tried.who.owner(), tried.err, holder.owner())
+				}
+			}
+			for _, store := range []Store{tokyo, osaka} {
+				if claims, err := store.Claims(ctx); err != nil || len(claims) != 1 || claims[0].Owner != holder.owner() {
+					t.Errorf("%s holds %+v (%v), want the claim of %s", store.Endpoint(), claims, err, holder.owner())
+				}
+			}
+		})
+	}
+}
+
+// interruptedStore lets something else happen before each read and write.
+type interruptedStore struct {
+	*SQLStore
+	before func()
+}
+
+func (s *interruptedStore) Claims(ctx context.Context) ([]Claim, error) {
+	s.before()
+	return s.SQLStore.Claims(ctx)
+}
+
+func (s *interruptedStore) Put(ctx context.Context, c Claim) error {
+	s.before()
+	return s.SQLStore.Put(ctx, c)
+}
+
 // A refresh that failed may have been written all the same. The claim is this
 // run's either way.
 func TestAClaimWhoseRefreshSeemedToFailIsStillThisRuns(t *testing.T) {

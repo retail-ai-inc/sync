@@ -13,6 +13,7 @@ import (
 	_ "github.com/go-sql-driver/mysql"
 	_ "github.com/lib/pq"
 	goredis "github.com/redis/go-redis/v9"
+	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
@@ -298,28 +299,56 @@ func TestAReplacedRunCannotTouchTheClaimOfTheNext(t *testing.T) {
 // for ever.
 func TestAnAbandonedClaimCanBeTakenOver(t *testing.T) {
 	for name, build := range stores {
-		t.Run(name, func(t *testing.T) {
-			s := build(t)
-			ctx := context.Background()
+		for _, unreadable := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, with a time that cannot be read: %v", name, unreadable), func(t *testing.T) {
+				s := build(t)
+				ctx := context.Background()
 
-			abandoned := Claim{TaskID: 41, Role: RoleTarget, Peer: "tokyo:3306",
-				Owner: "gone", UpdatedAt: time.Now().UTC().Add(-10 * ConcurrentAfter)}
-			if err := s.Put(ctx, abandoned); err != nil {
-				t.Fatalf("Put: %v", err)
-			}
+				abandoned := Claim{TaskID: 41, Role: RoleTarget, Peer: "tokyo:3306",
+					Owner: "gone", UpdatedAt: time.Now().UTC().Add(-10 * ConcurrentAfter)}
+				if err := s.Put(ctx, abandoned); err != nil {
+					t.Fatalf("Put: %v", err)
+				}
+				if unreadable {
+					spoil(t, s)
+				}
 
-			taking := abandoned
-			taking.Owner = "host-b"
-			taking.UpdatedAt = time.Now().UTC()
-			if err := s.Put(ctx, taking); err != nil {
-				t.Fatalf("an abandoned claim was not taken over: %v", err)
-			}
+				taking := abandoned
+				taking.Owner = "host-b"
+				taking.UpdatedAt = time.Now().UTC()
+				if err := s.Put(ctx, taking); err != nil {
+					t.Fatalf("an abandoned claim was not taken over: %v", err)
+				}
 
-			claims, _ := s.Claims(ctx)
-			if len(claims) != 1 || claims[0].Owner != "host-b" {
-				t.Errorf("after the takeover the store holds %+v", claims)
-			}
-		})
+				claims, _ := s.Claims(ctx)
+				if len(claims) != 1 || claims[0].Owner != "host-b" {
+					t.Errorf("after the takeover the store holds %+v", claims)
+				}
+			})
+		}
+	}
+}
+
+// spoil gives the claims of task 41 a time that cannot be read, and that comes
+// after any other as a text.
+func spoil(t *testing.T, s Store) {
+	t.Helper()
+
+	const at = "9999-99-99T99:99:99Z"
+	ctx := context.Background()
+	var err error
+	switch s := s.(type) {
+	case *SQLStore:
+		_, err = s.DB.ExecContext(ctx, "UPDATE "+s.qualified()+" SET updated_at = '"+at+"'")
+	case *MongoStore:
+		_, err = s.Database.Collection(tableName).UpdateByID(ctx, 41,
+			bson.M{"$set": bson.M{"updated_at": at, "updated_unix": at}})
+	case *RedisStore:
+		err = s.Client.HSet(ctx, RedisKey, "41", `{"task_id":41,"owner":"gone","updated_at":"`+at+`"}`,
+			"41:at", at).Err()
+	}
+	if err != nil {
+		t.Fatalf("spoil the claim: %v", err)
 	}
 }
 

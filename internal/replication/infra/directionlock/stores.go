@@ -171,19 +171,31 @@ func isDeadlock(err error) bool {
 }
 
 func (s *SQLStore) put(ctx context.Context, c Claim) error {
+	// A claim whose time cannot be read is abandoned too, as in Claims. As a text
+	// it can come after any time, so the claim is known by the text itself.
+	var unreadable string
+	err := s.DB.QueryRowContext(ctx, fmt.Sprintf("SELECT updated_at FROM %s WHERE task_id = %s",
+		s.qualified(), s.arg(1)), c.TaskID).Scan(&unreadable)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("read %s: %w", s.qualified(), err)
+	}
+	if _, err := time.Parse(time.RFC3339, unreadable); err == nil {
+		unreadable = ""
+	}
+
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 
 	// Only this owner's claim, the one it replaces, or one nobody has refreshed
-	// for long enough to count as abandoned, may be cleared. Another live claim is
-	// left where it is, and the insert below then writes nothing.
+	// for long enough to count as abandoned, may be cleared. Another live claim
+	// is left where it is, and the insert below then writes nothing.
 	stale := c.UpdatedAt.Add(-ConcurrentAfter).Format(time.RFC3339)
 	if _, err := tx.ExecContext(ctx, fmt.Sprintf(
-		"DELETE FROM %s WHERE task_id = %s AND (owner = %s OR owner = %s OR updated_at < %s)",
-		s.qualified(), s.arg(1), s.arg(2), s.arg(3), s.arg(4)),
-		c.TaskID, c.Owner, c.replaces(), stale); err != nil {
+		"DELETE FROM %s WHERE task_id = %s AND (owner = %s OR owner = %s OR updated_at < %s OR updated_at = %s)",
+		s.qualified(), s.arg(1), s.arg(2), s.arg(3), s.arg(4), s.arg(5)),
+		c.TaskID, c.Owner, c.replaces(), stale, unreadable); err != nil {
 		_ = tx.Rollback()
 		return fmt.Errorf("write %s: %w", s.qualified(), err)
 	}
@@ -307,8 +319,8 @@ func (s *MongoStore) Put(ctx context.Context, c Claim) error {
 	_, err := s.Database.Collection(tableName).UpdateOne(ctx,
 		bson.M{"_id": c.TaskID, "$or": []bson.M{
 			{"owner": bson.M{"$in": bson.A{c.Owner, c.replaces()}}},
-			{"updated_unix": bson.M{"$lt": stale}},
-			{"updated_unix": bson.M{"$exists": false}},
+			// Also when it is missing or no number.
+			{"updated_unix": bson.M{"$not": bson.M{"$gte": stale}}},
 		}},
 		bson.M{"$set": document},
 		options.UpdateOne().SetUpsert(true))

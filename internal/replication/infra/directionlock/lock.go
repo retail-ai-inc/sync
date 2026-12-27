@@ -187,6 +187,10 @@ type Conflict struct {
 }
 
 func (c *Conflict) Error() string {
+	if c.Existing == (Claim{}) {
+		// Refused by the store, which does not say whose claim it holds.
+		return fmt.Sprintf("refusing to replicate: %s, on %s", c.Reason, c.Endpoint)
+	}
 	return fmt.Sprintf("refusing to replicate: %s. %s is claimed by task %d as its "+
 		"%s of %s, held by %s and last refreshed at %s",
 		c.Reason, c.Endpoint, c.Existing.TaskID, c.Existing.Role,
@@ -251,7 +255,10 @@ const ConcurrentAfter = 3 * HeartbeatInterval
 func (g *Guard) Acquire(ctx context.Context) error {
 	now := g.now()
 	g.run = rand.Text()[:runLength]
-	// Whose claims on this task there are, for this run to replace.
+	// The claims of an earlier run of this process, for this one to replace. An
+	// abandoned claim of another process is not one of them: that process may wake
+	// and refresh it before this run writes its own, and only the store, at the
+	// moment of the write, can tell whether it still is abandoned.
 	found := map[Role]string{}
 
 	targetClaims, err := g.Target.Claims(ctx)
@@ -278,7 +285,7 @@ func (g *Guard) Acquire(ctx context.Context) error {
 		if conflict := g.concurrentWith(existing, now, g.Target.Endpoint()); conflict != nil {
 			return conflict
 		}
-		if existing.TaskID == g.TaskID {
+		if existing.TaskID == g.TaskID && g.ours(existing.Owner) {
 			found[RoleTarget] = existing.Owner
 		}
 		if existing.TaskID == g.TaskID || !existing.Fresh(now, g.staleAfter()) {
@@ -311,7 +318,7 @@ func (g *Guard) Acquire(ctx context.Context) error {
 		if conflict := g.concurrentWith(existing, now, g.Source.Endpoint()); conflict != nil {
 			return conflict
 		}
-		if existing.TaskID == g.TaskID {
+		if existing.TaskID == g.TaskID && g.ours(existing.Owner) {
 			found[RoleSource] = existing.Owner
 		}
 		if existing.TaskID == g.TaskID || !existing.Fresh(now, g.staleAfter()) {
@@ -400,7 +407,7 @@ func claimFailure(endpoint string, err error) error {
 	if errors.Is(err, ErrClaimHeld) {
 		return &Conflict{
 			Endpoint:   endpoint,
-			Reason:     "another process is already running this task against it",
+			Reason:     "another process is already running this task and holds its claim",
 			Concurrent: true,
 		}
 	}
