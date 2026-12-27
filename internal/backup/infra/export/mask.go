@@ -1,19 +1,24 @@
 package export
 
 import (
+	"encoding/json"
 	"net/url"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/retail-ai-inc/sync/internal/platform/timex"
 )
 
-// masker takes the credentials out of a text on its way to the log. A command
-// that fails can repeat the address it was given, password and all.
+// masker takes the credentials out of a text on its way to the log, and the texts
+// a job filters by, such as an e-mail address. A command that fails can repeat
+// all it was given: the address, password and all, and the whole statement.
 type masker struct{ replacer *strings.Replacer }
 
 func newMasker(config ExecutorBackupConfig) masker {
-	forms := map[string]bool{}
+	// What to look for, and what stands there instead.
+	forms := map[string]string{}
 	for _, value := range []string{passwordIn(config.Database.URL),
 		config.Database.Password, config.Destination.ServiceAccount} {
 		if value == "" {
@@ -25,17 +30,33 @@ func newMasker(config ExecutorBackupConfig) masker {
 		}
 		// As it is, as an address holds it, and as a quoted error does.
 		for _, form := range []string{value, plain} {
-			forms[form] = true
-			forms[url.QueryEscape(form)] = true
+			forms[form] = "***"
+			forms[url.QueryEscape(form)] = "***"
 			// What buildMongoDBConnectionString makes of it.
-			forms[strings.ReplaceAll(url.QueryEscape(form), "+", "%20")] = true
-			forms[url.PathEscape(form)] = true
-			forms[strings.TrimPrefix(url.UserPassword("", form).String(), ":")] = true
+			forms[strings.ReplaceAll(url.QueryEscape(form), "+", "%20")] = "***"
+			forms[url.PathEscape(form)] = "***"
+			forms[strings.TrimPrefix(url.UserPassword("", form).String(), ":")] = "***"
 			quoted := strconv.Quote(form)
-			forms[quoted[1:len(quoted)-1]] = true
+			forms[quoted[1:len(quoted)-1]] = "***"
 		}
 	}
 	delete(forms, "")
+	for _, conditions := range config.Query {
+		for _, part := range []map[string]interface{}{conditions, cleanQueryStringValues(conditions)} {
+			for _, value := range part {
+				for _, text := range textsIn(value) {
+					// Only in its quotes, or a short one would be taken out of other words.
+					// A server repeats the text itself, and not what stood for it.
+					forms["'"+escapeMySQLString(text)+"'"] = "'***'"
+					forms["'"+text+"'"] = "'***'"
+					forms[strconv.Quote(text)] = `"***"`
+					if quoted, err := json.Marshal(text); err == nil {
+						forms[string(quoted)] = `"***"`
+					}
+				}
+			}
+		}
+	}
 
 	// The longest first, so that no form is cut short by one it contains.
 	ordered := make([]string, 0, len(forms))
@@ -46,9 +67,30 @@ func newMasker(config ExecutorBackupConfig) masker {
 
 	var pairs []string
 	for _, form := range ordered {
-		pairs = append(pairs, form, "***")
+		pairs = append(pairs, form, forms[form])
 	}
 	return masker{strings.NewReplacer(pairs...)}
+}
+
+// textsIn are the texts of a condition. A number or a date is not one, whoever
+// looks for the reason of an empty backup needs the dates.
+func textsIn(value interface{}) []string {
+	var texts []string
+	switch v := value.(type) {
+	case string:
+		if v != "" && !timex.IsDate(v) {
+			texts = append(texts, v)
+		}
+	case []interface{}:
+		for _, one := range v {
+			texts = append(texts, textsIn(one)...)
+		}
+	case map[string]interface{}:
+		for _, one := range v {
+			texts = append(texts, textsIn(one)...)
+		}
+	}
+	return texts
 }
 
 // mask takes out the job's own credentials, once a job has been read, and then
@@ -61,7 +103,13 @@ func (m masker) mask(text string) string {
 	var masked strings.Builder
 	for text != "" {
 		line := upTo(text, "\r\n")
-		maskLine(&masked, line)
+		maskLine(&masked, equalsText.ReplaceAllStringFunc(line, func(found string) string {
+			from := strings.Index(found, "'")
+			if timex.IsDate(strings.Trim(found[from:], "'")) {
+				return found
+			}
+			return found[:from] + "'***'"
+		}))
 		if text = text[len(line):]; text != "" {
 			masked.WriteByte(text[0])
 			text = text[1:]
@@ -133,6 +181,13 @@ var (
 		`|((?:` + named + `|authorization)` + is + `|--password[ \t]+)` +
 		`|(token` + is + `(?:bearer[ \t]+)?|\bbearer[ \t]+(?:tokens?(?:[ \t=:]+|$))?)`)
 
+	// equalsText is a text in the WHERE that convertTimeRangeQueryForMySQL writes, or
+	// one that MySQL cannot make a date or a number of. MySQL repeats only the first
+	// 80 or 128 characters, so the text can be cut short, and is then not the one that
+	// the job holds. One that is masked already or a date ends at its quote: the next
+	// can be the message's own.
+	equalsText = regexp.MustCompile("(?:` = |value: )'(?:\\*{3}'|\\d{4}-[0-9T:.Z+ -]*'|(?:[^'\\\\]|\\\\.|'')*'?)")
+
 	// closed is a secret whose end is known: one in quotes that nothing follows
 	// directly, or one that has been masked already.
 	closed = regexp.MustCompile(`^("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\*{3})(?:[\s,;:)}\]&]|$)`)
@@ -183,5 +238,6 @@ func passwordIn(address string) string {
 	return rest[:at] + servers[:strings.LastIndex(servers, "@")]
 }
 
-// Masked is a text about this run without the credentials of its job.
+// Masked is a text about this run without the credentials of its job and the texts
+// it filters by.
 func (e *BackupExecutor) Masked(text string) string { return e.credentials.mask(text) }

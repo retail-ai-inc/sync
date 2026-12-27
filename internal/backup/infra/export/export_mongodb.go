@@ -116,8 +116,8 @@ func (e *BackupExecutor) executeExternalMongoExportWithOptions(ctx context.Conte
 			return fmt.Errorf("render the filter for %s: %w", collection, err)
 		}
 		args = append(args, "--query", string(queryJSON))
-		queryDescription = string(queryJSON)
-		logrus.Infof("[BackupExecutor] Applied query for collection %s: %s", collection, string(queryJSON))
+		queryDescription = e.Masked(string(queryJSON))
+		logrus.Infof("[BackupExecutor] Applied query for collection %s: %s", collection, queryDescription)
 	} else {
 		// If no query conditions, export all data
 		logrus.Infof("[BackupExecutor] No query conditions found for collection %s, exporting all data", collection)
@@ -137,7 +137,7 @@ func (e *BackupExecutor) executeExternalMongoExportWithOptions(ctx context.Conte
 
 	output, err := cmd.CombinedOutput()
 	if err != nil {
-		return fmt.Errorf("mongoexport failed: %w, output: %s", err, string(output))
+		return fmt.Errorf("mongoexport failed: %w, output: %s", err, e.Masked(string(output)))
 	}
 
 	if _, err := os.Stat(outputPath); err != nil {

@@ -209,7 +209,7 @@ func (e *BackupExecutor) executeExternalMySQLDump(ctx context.Context, host, por
 		}
 		if whereClause != "" {
 			args = append(args, "--where", whereClause)
-			logrus.Infof("[BackupExecutor] Applied WHERE clause for table %s: %s", table, whereClause)
+			logrus.Infof("[BackupExecutor] Applied WHERE clause for table %s: %s", table, e.Masked(whereClause))
 		}
 	} else {
 		logrus.Warnf("[BackupExecutor] ⚠️  No query conditions found for table %s, exporting all data", table)
@@ -388,7 +388,7 @@ except Exception as e:
 	if rows, err := countCSVDataRows(outputPath); err != nil {
 		logrus.Warnf("[BackupExecutor] Could not count the rows of %s: %v", outputPath, err)
 	} else {
-		reportIfEmpty("MySQL", table, rows, selectQuery)
+		reportIfEmpty("MySQL", table, rows, e.Masked(selectQuery))
 		e.countRecords(table, rows)
 	}
 

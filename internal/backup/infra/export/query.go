@@ -112,7 +112,7 @@ func (e *BackupExecutor) buildMySQLSelectQuery(table string, config ExecutorBack
 		query += " WHERE " + whereClause
 	}
 
-	logrus.Infof("[BackupExecutor] Built SELECT query: %s", query)
+	logrus.Infof("[BackupExecutor] Built SELECT query: %s", e.Masked(query))
 	return query, nil
 }
 
@@ -134,8 +134,8 @@ func (e *BackupExecutor) convertTimeRangeQueryForMySQL(query map[string]interfac
 		if timeQuery, ok := value.(map[string]interface{}); ok {
 			timeType, exists := timeQuery["type"]
 			if !exists || timeType != "daily" {
-				return "", fmt.Errorf("the condition on %s is a %v range, which this "+
-					"does not know how to express", key, timeType)
+				return "", fmt.Errorf("the condition on %s is a %s range, which this "+
+					"does not know how to express", key, e.Masked(fmt.Sprintf("%q", fmt.Sprint(timeType))))
 			}
 
 			startUTC, endUTC, err := dailyWindow(timeQuery)
