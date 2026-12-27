@@ -306,7 +306,7 @@ func (c column) enumText(value interface{}) (string, error) {
 		// What MySQL stores for a value it did not recognise, and prints as this.
 		return "", nil
 	}
-	if n < 0 || int(n) > len(c.labels) {
+	if n < 0 || n > int64(len(c.labels)) {
 		return "", fmt.Errorf("the binlog gives its value as number %d of %d", n, len(c.labels))
 	}
 	return c.labels[n-1], nil

@@ -44,7 +44,7 @@ func newMasker(config ExecutorBackupConfig) masker {
 	}
 	sort.Slice(ordered, func(i, j int) bool { return len(ordered[i]) > len(ordered[j]) })
 
-	pairs := make([]string, 0, 2*len(ordered))
+	var pairs []string
 	for _, form := range ordered {
 		pairs = append(pairs, form, "***")
 	}
