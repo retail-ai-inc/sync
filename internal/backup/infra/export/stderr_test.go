@@ -118,10 +118,10 @@ func TestWhatIsKeptIsMaskedBeforeItIsCut(t *testing.T) {
 // A line that does not end is not held back for as long as the command runs, and
 // letting it go in pieces cuts no password in two either.
 func TestALineThatDoesNotEndIsPassedOnWithoutThePassword(t *testing.T) {
-	block := strings.Repeat("y", 90) + "hunter2"
-	for lead := range len(block) { // the line is cut at every place in it
+	const block = "yhunter2"
+	for lead := range len(block) { // the line is cut at every place in it, twice
 		complained := complaint{credentials: newMasker(mysqlBackupConfig("", "", ""))}
-		line := strings.Repeat("y", lead) + strings.Repeat(block, 200)
+		line := strings.Repeat("y", lead) + strings.Repeat(block, 3*stderrTailBytes/len(block)+200)
 		passed := passedOn(t, func() {
 			for rest := line; rest != ""; {
 				n := min(997, len(rest))
@@ -134,7 +134,8 @@ func TestALineThatDoesNotEndIsPassedOnWithoutThePassword(t *testing.T) {
 			complained.end()
 		})
 		if want := strings.ReplaceAll(line, "hunter2", "***"); passed != want {
-			t.Fatalf("with %d in front, %d of the 200 passwords are masked", lead, strings.Count(passed, "***"))
+			t.Fatalf("with %d in front, %d of %d passwords are masked", lead,
+				strings.Count(passed, "***"), strings.Count(line, "hunter2"))
 		}
 	}
 }
