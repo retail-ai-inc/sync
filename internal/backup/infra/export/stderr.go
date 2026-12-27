@@ -25,10 +25,12 @@ const stderrTailBytes = 4 << 10
 // so the container log still has the whole of it.
 type complaint struct {
 	kept bytes.Buffer
+	// credentials are masked in what is passed through.
+	credentials masker
 }
 
 func (c *complaint) Write(p []byte) (int, error) {
-	n, err := os.Stderr.Write(p)
+	_, err := io.WriteString(os.Stderr, c.credentials.mask(string(p)))
 	c.kept.Write(p)
 	if c.kept.Len() > stderrTailBytes {
 		trimmed := c.kept.Bytes()[c.kept.Len()-stderrTailBytes:]
@@ -37,7 +39,7 @@ func (c *complaint) Write(p []byte) (int, error) {
 		c.kept.Reset()
 		c.kept.Write(rest)
 	}
-	return n, err
+	return len(p), err
 }
 
 // String is what to put in the error, or "" when the command said nothing.

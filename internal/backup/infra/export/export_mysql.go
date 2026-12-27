@@ -221,7 +221,7 @@ func (e *BackupExecutor) executeExternalMySQLDump(ctx context.Context, host, por
 	defer outFile.Close()
 
 	cmd.Stdout = outFile
-	var complained complaint
+	complained := complaint{credentials: e.credentials}
 	cmd.Stderr = &complained
 
 	// Display command line arguments with password masked
@@ -336,7 +336,8 @@ except Exception as e:
 	}
 
 	pythonCmd.Stdout = outFile
-	var mysqlComplained, pythonComplained complaint
+	mysqlComplained := complaint{credentials: e.credentials}
+	pythonComplained := complaint{credentials: e.credentials}
 	mysqlCmd.Stderr = &mysqlComplained
 	pythonCmd.Stderr = &pythonComplained
 

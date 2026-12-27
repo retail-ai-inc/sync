@@ -104,11 +104,12 @@ func TestUpdateBackupTaskStatusRecordsTheError(t *testing.T) {
 	resetTaskStatus(t)
 	RecordRun("t1", &domain.Run{TaskID: "t1", Status: "running"})
 
-	AdvanceRun("t1", "failed", "backup failed", errors.New("disk full"))
+	AdvanceRun("t1", "failed", "backup failed",
+		errors.New("mongoexport failed: exit status 1, output: mongodb://u:hunter2@db: connection refused"))
 
 	got, _ := LookupRun("t1")
-	if got.Error != "disk full" {
-		t.Errorf("Error = %q, want %q", got.Error, "disk full")
+	if want := "MongoDB export: the server could not be reached"; got.Error != want {
+		t.Errorf("Error = %q, want %q", got.Error, want)
 	}
 }
 

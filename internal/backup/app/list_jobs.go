@@ -31,6 +31,12 @@ func ListJobs() ([]JobView, error) {
 
 	var views []JobView
 	for _, job := range jobs {
+		// Earlier versions stored the error itself, and a job that has not run
+		// since still holds it.
+		if last := job.LastRun(); last.Status != domain.RunCompleted && last.Message != "" {
+			last.Message = failureSummary(last.Message)
+			job.SetLastRun(last)
+		}
 		config, err := job.Config()
 		if err != nil {
 			logrus.Warnf("[Backup] Job %d has an unusable configuration: %v", job.ID(), err)

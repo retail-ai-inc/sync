@@ -20,6 +20,8 @@ type BackupExecutor struct {
 	db *sql.DB
 	// tally is what this run has backed up so far, read once it is over.
 	tally tally
+	// credentials are the ones of the job being run, kept out of the log.
+	credentials masker
 }
 
 type ExecutorBackupConfig struct {
@@ -62,6 +64,7 @@ func (e *BackupExecutor) Execute(ctx context.Context, taskID int) error {
 	if err := json.Unmarshal([]byte(task.ConfigJSON), &config); err != nil {
 		return fmt.Errorf("failed to parse config: %w", err)
 	}
+	e.credentials = newMasker(config)
 
 	logrus.Debugf("[BackupExecutor] Starting backup for task %d (%s, type: %s)",
 		taskID, config.Name, config.SourceType)
