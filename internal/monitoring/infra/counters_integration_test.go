@@ -3,6 +3,7 @@
 package infra
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"database/sql"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	goredis "github.com/redis/go-redis/v9"
+	"github.com/sirupsen/logrus"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
@@ -609,7 +611,7 @@ func seedCompanies(t *testing.T, endpoint, database, collection string, day time
 // as an exact count beside the source's filtered one.
 func TestARenamedCollectionIsCountedWithItsQuery(t *testing.T) {
 	useMonitoringDB(t)
-	logger, _ := captureLog()
+	logger, out := captureLog()
 
 	database := harness.UniqueName("renamed")
 	seedCompanies(t, harness.MongoSource, database, "orders", time.Now())
@@ -624,13 +626,61 @@ func TestARenamedCollectionIsCountedWithItsQuery(t *testing.T) {
 			SourceTable: "orders", TargetTable: "orders_dr",
 			CountQuery: map[string]interface{}{"conditions": []map[string]interface{}{
 				{"table": "orders", "field": "companyId", "operator": "=", "value": "1"},
+				{"table": "orders", "field": "mail", "operator": "!=", "value": "someone@example.com"},
 			}},
 		}}}},
 	}, logger)
 
+	if strings.Contains(out.String(), "someone@") {
+		t.Errorf("the log holds a text that is counted by: %s", out.String())
+	}
 	rows := publishedRows(t, id)
 	if len(rows) != 1 || rows[0].Source != 3 || rows[0].Target != 3 {
 		t.Errorf("counted %+v, want orders at 3/3", rows)
+	}
+}
+
+// What a server is doing is what every client asks of it, values and all.
+func TestTheListOfChangeStreamsDoesNotRepeatWhatClientsAskFor(t *testing.T) {
+	database := harness.UniqueName("streams")
+	seedMongoCollection(t, harness.MongoSource, database, "orders", 1)
+	client, err := mongo.Connect(options.Client().ApplyURI(mongoTestURI(t, harness.MongoSource, database)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	ended := make(chan struct{})
+	t.Cleanup(func() { cancel(); <-ended; _ = client.Disconnect(context.Background()) })
+	stream, err := client.Database(database).Collection("orders").Watch(ctx,
+		bson.A{bson.M{"$match": bson.M{"fullDocument.mail": "someone@example.com"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { defer close(ended); stream.Next(ctx) }()
+
+	var logged bytes.Buffer
+	previous, level := logrus.StandardLogger().Out, logrus.GetLevel()
+	logrus.SetOutput(&logged)
+	logrus.SetLevel(logrus.DebugLevel)
+	t.Cleanup(func() { logrus.SetOutput(previous); logrus.SetLevel(level) })
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		doing, err := client.Database("admin").RunCommand(context.Background(),
+			bson.D{{Key: "currentOp", Value: 1}, {Key: "active", Value: true}}).Raw()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(doing.String(), "someone@example.com") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the server does not say what the stream asks for: %s", doing)
+		}
+	}
+	if _, _, err := getMongoDBActiveChangeStreams(context.Background(), client); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(logged.String(), "someone@example.com") {
+		t.Errorf("the log holds what a client asked for: %s", logged.String())
 	}
 }
 
@@ -664,12 +714,16 @@ func dailySummaryCounts(t *testing.T, target string) {
 			SourceTable: "orders", TargetTable: target,
 			CountQuery: map[string]interface{}{"conditions": []map[string]interface{}{
 				{"table": "orders", "field": "companyId", "operator": "=", "value": "1"},
+				{"table": "orders", "field": "mail", "operator": "!=", "value": "someone@example.com"},
 				{"table": "orders", "field": "created_at", "operator": "dateRange", "value": "daily"},
 			}},
 		}}}},
 	}, logger, start, end)
 
 	text := out.String()
+	if strings.Contains(text, "someone@") || !strings.Contains(text, "mail != ") {
+		t.Errorf("the log holds a text that is counted by, or not the field: %s", text)
+	}
 	if !strings.Contains(text, "src_yesterday_count=3") || !strings.Contains(text, "tgt_yesterday_count=3") {
 		t.Errorf("the summary did not count 3 on both ends: %s", text)
 	}

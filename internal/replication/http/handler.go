@@ -102,9 +102,6 @@ func SyncListHandler(w http.ResponseWriter, r *http.Request) {
 			httpx.ConvertTimeToJST(v.Task.LastRunTime()),
 			v.Name, v.Config)
 
-		itemJSON, _ := json.Marshal(item)
-		logrus.Debugf("Returned item: %s", string(itemJSON))
-
 		result = append(result, item)
 	}
 

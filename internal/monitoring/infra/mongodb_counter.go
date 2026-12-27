@@ -51,7 +51,7 @@ func CountAndLogMongoDB(ctx context.Context, sc config.SyncConfig, log *logrus.L
 						countQuery = &domain.CountQuery{
 							Conditions: conditionsList,
 						}
-						log.Debugf("[Monitor] Using conditions for %s: %+v",
+						log.Debugf("[Monitor] Using conditions for %s: %v",
 							tblMap.SourceTable, countQuery.Conditions)
 					}
 				}
@@ -161,31 +161,10 @@ func CountAndLogMongoDB(ctx context.Context, sc config.SyncConfig, log *logrus.L
 	}
 }
 
+// getMongoDBActiveChangeStreams names the change streams that the server runs. The
+// operations themselves stay out of the log: they are those of every client, with
+// the values each of them looks for.
 func getMongoDBActiveChangeStreams(ctx context.Context, client *mongo.Client) ([]string, int, error) {
-	var fullResult bson.M
-	err := client.Database("admin").RunCommand(ctx, bson.D{{Key: "currentOp", Value: 1}, {Key: "active", Value: true}}).Decode(&fullResult)
-	if err != nil {
-		return nil, 0, fmt.Errorf("run full currentOp command failed: %w", err)
-	}
-
-	if data, err := json.Marshal(fullResult); err == nil {
-		logrus.Debugf("[MongoDB Monitor] Full currentOp result: %s", string(data))
-
-		if inprog, ok := fullResult["inprog"].(bson.A); ok && len(inprog) > 0 {
-			if first, ok := inprog[0].(bson.M); ok {
-				if firstData, err := json.Marshal(first); err == nil {
-					logrus.Debugf("[MongoDB Monitor] Sample operation: %s", string(firstData))
-				}
-
-				keys := make([]string, 0)
-				for k := range first {
-					keys = append(keys, k)
-				}
-				logrus.Debugf("[MongoDB Monitor] Available fields: %v", keys)
-			}
-		}
-	}
-
 	cmd := bson.D{
 		{Key: "currentOp", Value: 1},
 		{Key: "active", Value: true},
@@ -198,7 +177,7 @@ func getMongoDBActiveChangeStreams(ctx context.Context, client *mongo.Client) ([
 	}
 
 	var result bson.M
-	err = client.Database("admin").RunCommand(ctx, cmd).Decode(&result)
+	err := client.Database("admin").RunCommand(ctx, cmd).Decode(&result)
 	if err != nil {
 		return nil, 0, fmt.Errorf("run filtered currentOp command failed: %w", err)
 	}
@@ -231,10 +210,6 @@ func getMongoDBActiveChangeStreams(ctx context.Context, client *mongo.Client) ([
 				if isChangeStream {
 					csCount++
 					activeStreams = append(activeStreams, changeStreamInfo)
-
-					if csData, err := json.Marshal(opDoc); err == nil {
-						logrus.Debugf("[MongoDB Monitor] Found ChangeStream: %s", string(csData))
-					}
 				}
 			}
 		}
@@ -323,12 +298,8 @@ func LogYesterdayMongoDBVolume(ctx context.Context, sc config.SyncConfig, log *l
 
 		// Log the conditions being used for yesterday's query for debugging
 		if len(yesterdayConditions) > 1 {
-			conditionDetails := make([]string, len(yesterdayConditions))
-			for i, cond := range yesterdayConditions {
-				conditionDetails[i] = fmt.Sprintf("%s %s %v", cond.Field, cond.Operator, cond.Value)
-			}
-			log.Debugf("[Monitor] Yesterday query conditions for %s: [%s]",
-				tblMap.SourceTable, strings.Join(conditionDetails, ", "))
+			log.Debugf("[Monitor] Yesterday query conditions for %s: %v",
+				tblMap.SourceTable, yesterdayConditions)
 		}
 
 		queryCounter := NewQueryCounterWithYesterdaySupport(log, yesterdayStart, yesterdayEnd)

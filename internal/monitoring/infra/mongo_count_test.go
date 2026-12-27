@@ -3,12 +3,14 @@ package infra
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/retail-ai-inc/sync/internal/monitoring/domain"
 	"github.com/sirupsen/logrus"
+	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
@@ -56,6 +58,22 @@ func countedFilter(t *testing.T, qc *QueryCounter, out *bytes.Buffer,
 	}
 	t.Fatalf("no query was logged; output was:\n%s", out.String())
 	return ""
+}
+
+// builtFilter is what the server would be asked, which the log does not hold: it
+// leaves out the texts.
+func builtFilter(t *testing.T, qc *QueryCounter, conditions ...domain.CountCondition) string {
+	t.Helper()
+
+	filter, err := qc.filterOf("shop", "orders", &domain.CountQuery{Conditions: conditions})
+	if err != nil {
+		t.Fatal(err)
+	}
+	text, err := bson.MarshalExtJSON(filter, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(text)
 }
 
 func loggingCounter(t *testing.T) (*QueryCounter, *bytes.Buffer) {
@@ -113,28 +131,25 @@ func TestAConditionForAnotherTableIsIgnored(t *testing.T) {
 // TestTheEqualityOperatorMatchesEitherRepresentation covers a value that looks
 // like a number.
 func TestTheEqualityOperatorMatchesEitherRepresentation(t *testing.T) {
-	qc, out := loggingCounter(t)
+	qc, _ := loggingCounter(t)
 
 	tests := []struct {
 		value string
 		want  string
 	}{
-		{"42", "status: {$in: [42 42]}"},
-		{"4.5", "status: {$in: [4.5 4.5]}"},
-		{"active", `status: "active"`},
-		{"-1", "status: {$in: [-1 -1]}"},
+		{"42", `{"status":{"$in":[42,"42"]}}`},
+		{"4.5", `{"status":{"$in":[4.5,"4.5"]}}`},
+		{"active", `{"status":"active"}`},
+		{"-1", `{"status":{"$in":[-1,"-1"]}}`},
 		// A zero-padded id keeps its padding in the string half of the match.
-		{"0042", "status: {$in: [42 0042]}"},
+		{"0042", `{"status":{"$in":[42,"0042"]}}`},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.value, func(t *testing.T) {
-			got := countedFilter(t, qc, out, "orders", &domain.CountQuery{
-				Conditions: []domain.CountCondition{
-					{Table: "orders", Field: "status", Operator: "=", Value: tc.value},
-				},
-			})
-			if !strings.Contains(got, tc.want) {
+			got := builtFilter(t, qc,
+				domain.CountCondition{Table: "orders", Field: "status", Operator: "=", Value: tc.value})
+			if got != tc.want {
 				t.Errorf("query = %q, want %q", got, tc.want)
 			}
 		})
@@ -143,14 +158,11 @@ func TestTheEqualityOperatorMatchesEitherRepresentation(t *testing.T) {
 
 // TestANumericStringIdIsStillMatched is the case that mattered.
 func TestANumericStringIdIsStillMatched(t *testing.T) {
-	qc, out := loggingCounter(t)
+	qc, _ := loggingCounter(t)
 
-	got := countedFilter(t, qc, out, "orders", &domain.CountQuery{
-		Conditions: []domain.CountCondition{
-			{Table: "orders", Field: "order_id", Operator: "=", Value: "1001"},
-		},
-	})
-	if !strings.Contains(got, "1001 1001") {
+	got := builtFilter(t, qc,
+		domain.CountCondition{Table: "orders", Field: "order_id", Operator: "=", Value: "1001"})
+	if !strings.Contains(got, `[1001,"1001"]`) {
 		t.Errorf("query = %q, want both the number and the string matched", got)
 	}
 }
@@ -185,19 +197,16 @@ func TestTheComparisonOperators(t *testing.T) {
 }
 
 func TestTheComparisonOperatorsAcceptFloatsAndStrings(t *testing.T) {
-	qc, out := loggingCounter(t)
+	qc, _ := loggingCounter(t)
 
 	for _, tc := range []struct{ value, want string }{
-		{"10.5", "$gt: 10.5"},
-		{"abc", `$gt: "abc"`},
+		{"10.5", `{"total":{"$gt":10.5}}`},
+		{"abc", `{"total":{"$gt":"abc"}}`},
 	} {
 		t.Run(tc.value, func(t *testing.T) {
-			got := countedFilter(t, qc, out, "orders", &domain.CountQuery{
-				Conditions: []domain.CountCondition{
-					{Table: "orders", Field: "total", Operator: ">", Value: tc.value},
-				},
-			})
-			if !strings.Contains(got, tc.want) {
+			got := builtFilter(t, qc,
+				domain.CountCondition{Table: "orders", Field: "total", Operator: ">", Value: tc.value})
+			if got != tc.want {
 				t.Errorf("query = %q, want %q", got, tc.want)
 			}
 		})
@@ -367,15 +376,44 @@ func TestTwoConditionsOnOneFieldAreReported(t *testing.T) {
 }
 
 func TestTwoConditionsOnDifferentFieldsAreBothApplied(t *testing.T) {
-	qc, out := loggingCounter(t)
+	qc, _ := loggingCounter(t)
 
-	got := countedFilter(t, qc, out, "orders", &domain.CountQuery{
-		Conditions: []domain.CountCondition{
-			{Table: "orders", Field: "total", Operator: ">", Value: "10"},
-			{Table: "orders", Field: "status", Operator: "=", Value: "paid"},
-		},
-	})
-	if !strings.Contains(got, "$gt: 10") || !strings.Contains(got, `status: "paid"`) {
+	got := builtFilter(t, qc,
+		domain.CountCondition{Table: "orders", Field: "total", Operator: ">", Value: "10"},
+		domain.CountCondition{Table: "orders", Field: "status", Operator: "=", Value: "paid"})
+	if !strings.Contains(got, `"total":{"$gt":10}`) || !strings.Contains(got, `"status":"paid"`) {
 		t.Errorf("query = %q, want both conditions", got)
+	}
+}
+
+// Somebody can count by an e-mail address or a customer's number.
+func TestTheLogDoesNotHoldTheTextsThatAreCountedBy(t *testing.T) {
+	qc, out := loggingCounter(t)
+	conditions := []domain.CountCondition{
+		{Table: "orders", Field: "mail", Operator: "=", Value: "someone@example.com"},
+		{Table: "orders", Field: "name", Operator: "!=", Value: "someone"},
+		{Table: "orders", Field: "total", Operator: ">", Value: "41"},
+		{Table: "orders", Field: "since", Operator: ">=", Value: "2026-12-24"},
+		{Table: "orders", Field: "created_at", Operator: "dateRange", Value: "yesterday"},
+	}
+	countedFilter(t, qc, out, "orders", &domain.CountQuery{Conditions: conditions})
+	logged := out.String() + fmt.Sprintf("%v %+v", conditions,
+		domain.CountCondition{Field: "mail", Operator: "dateRange", Value: "someone"})
+
+	_, err := qc.CountMongoDBDocuments(context.Background(), deadMongo(t), "shop", "orders", &domain.CountQuery{
+		Conditions: []domain.CountCondition{{Table: "orders", Operator: "=", Value: "someone"},
+			{Table: "orders", Field: "mail", Operator: "dateRange", Value: "someone"}}})
+	if err == nil {
+		t.Fatal("a condition without a field was counted by")
+	}
+	logged += err.Error()
+
+	if strings.Contains(logged, "someone") {
+		t.Errorf("the log holds a text: %s", logged)
+	}
+	for _, want := range []string{"mail", "name", "$gt: 41", "2026-12-24", "yesterday", "ISODate"} {
+		if !strings.Contains(logged, want) {
+			t.Errorf("the log does not say %q: %s", want, logged)
+		}
 	}
 }
