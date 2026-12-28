@@ -188,8 +188,7 @@ func planWithoutSchema(stmt ast.StmtNode, keepsDeleted bool) ddlDecision {
 		return ddlDecision{action: ddlBlock, reason: why}
 	}
 	if renamesColumn(stmt) {
-		return ddlDecision{action: ddlBlock, reason: "renames a column, and the documents already " +
-			"written keep the old name until each is renamed on the target"}
+		return ddlDecision{action: ddlBlock, reason: renamed}
 	}
 	if rules := addsCascade(stmt, keepsDeleted); rules != "" {
 		return ddlDecision{action: ddlBlock, reason: "adds a foreign key that changes the table's " +
@@ -265,6 +264,8 @@ func summaryOf(stmt ast.StmtNode, defaultSchema string) string {
 	switch s := stmt.(type) {
 	case *ast.CreateTableStmt:
 		kind = "CREATE TABLE"
+	case *ast.DropDatabaseStmt:
+		return "DROP DATABASE " + s.Name.O
 	case *ast.DropTableStmt:
 		kind = "DROP TABLE"
 	case *ast.TruncateTableStmt:
@@ -328,6 +329,10 @@ var alterations = map[ast.AlterTableType]string{
 	ast.AlterTableExchangePartition:   "EXCHANGE PARTITION",
 	ast.AlterTableReorganizePartition: "REORGANIZE PARTITION",
 }
+
+// renamed is why a statement that renames a column stops a task without a schema.
+const renamed = "renames a column, and the documents already written keep the old name until each is " +
+	"renamed on the target"
 
 func renamesColumn(stmt ast.StmtNode) bool {
 	alter, ok := stmt.(*ast.AlterTableStmt)
@@ -441,6 +446,11 @@ func (h *MyEventHandler) planDDL(defaultSchema, query string) ([]ddlDecision, er
 		}
 
 		what := summaryOf(stmt, defaultSchema) // before the names become the target's
+		if drop, ok := stmt.(*ast.DropDatabaseStmt); ok && h.rowsOnly && strings.EqualFold(drop.Name.O, h.sourceDatabase) {
+			_, why := isDestructive(stmt)
+			decisions = append(decisions, ddlDecision{action: ddlBlock, what: what, reason: why + " with every replicated table in it"})
+			continue
+		}
 		refs := tableRefs(stmt)
 		if h.rowsOnly {
 			refs = append(refs, swappedWith(stmt)...)

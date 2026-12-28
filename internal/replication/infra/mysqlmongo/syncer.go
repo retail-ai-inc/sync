@@ -11,9 +11,11 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/go-mysql-org/go-mysql/schema"
+	mysqldriver "github.com/go-sql-driver/mysql"
 	"github.com/sirupsen/logrus"
 
 	"github.com/retail-ai-inc/sync/internal/platform/config"
@@ -60,10 +62,18 @@ func (s *Syncer) Start(ctx context.Context) error {
 	labels := metrics.Labels{"task": fmt.Sprint(s.cfg.ID), "engine": domain.EngineLabel(s.cfg.Type)}
 	metrics.SetTaskInfo(labels, sourceAddress, targetAddress)
 
-	source, err := sql.Open("mysql", s.cfg.SourceConnection)
+	connection, err := mysqldriver.ParseDSN(s.cfg.SourceConnection)
 	if err != nil {
 		return fmt.Errorf("open the source: %w", err)
 	}
+	// Every query names its database. A connection made for one that has been
+	// dropped would fail, and the binlog could not be asked what happened.
+	connection.DBName = ""
+	connector, err := mysqldriver.NewConnector(connection)
+	if err != nil {
+		return fmt.Errorf("open the source: %w", err)
+	}
+	source := sql.OpenDB(connector)
 	defer source.Close()
 
 	client, err := mongodb.Connect(ctx, s.cfg.TargetConnection)
@@ -141,9 +151,8 @@ func (s *Syncer) Start(ctx context.Context) error {
 		return err
 	}
 	rows := &renderer{Mappings: s.cfg.Mappings, Logger: s.logger, CopyMissed: snapshotter.Missed}
-	// Held while a refusal is recorded, which the connection has to outlast.
-	recording := make(chan struct{}, 1)
-	defer func() { recording <- struct{}{} }()
+	var last lastWord
+	defer last.close()
 	reader := &mysql.Reader{
 		Config: asSource, Logger: s.logger, Labels: labels,
 		Render: rows.render, Source: source,
@@ -157,18 +166,17 @@ func (s *Syncer) Start(ctx context.Context) error {
 			if !snapshotter.Copying() {
 				return nil
 			}
-			// Ended first: the pipeline would finish the copy, which can take hours, and
-			// a copy that fails over the same change would end the run as one to try again.
 			err := startOver(refused)
-			run.end(err)
-
-			recording <- struct{}{}
-			defer func() { <-recording }()
-			saving, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-			defer cancel()
-			if saveErr := run.Save(saving, refusedKey, refused); saveErr != nil {
-				s.logger.Errorf("%s Could not record what the first copy stopped at: %v", logTag, saveErr)
-			}
+			last.record(func() {
+				// Ended first: the pipeline would finish the copy, which can take hours, and
+				// a copy that fails over the same change would end the run as one to try again.
+				run.end(err)
+				saving, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+				defer cancel()
+				if saveErr := run.Save(saving, refusedKey, refused); saveErr != nil {
+					s.logger.Errorf("%s Could not record what the first copy stopped at: %v", logTag, saveErr)
+				}
+			})
 			return err
 		},
 		OnRetained: func(what string) {
@@ -208,6 +216,28 @@ func (s *Syncer) Start(ctx context.Context) error {
 
 	s.logger.Infof("%s Starting synchronization...", logTag)
 	return run.why(runner.Run(ctx))
+}
+
+// lastWord lets the stream record why it stopped a run. The run ends meanwhile,
+// and must not take the connection away before that is done. A stream that comes
+// later than the end records nothing, and does not wait either.
+type lastWord struct {
+	mu     sync.Mutex
+	closed bool
+}
+
+func (l *lastWord) record(write func()) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !l.closed {
+		write()
+	}
+}
+
+func (l *lastWord) close() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.closed = true
 }
 
 // refusedKey is where a statement is kept that was refused during the first copy.

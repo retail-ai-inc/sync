@@ -77,6 +77,9 @@ type Reader struct {
 	// opened is where the event that opened the transaction ends. Its BEGIN
 	// starts there; an XA START takes that place without being reported.
 	opened uint32
+	// alone is where the first statement of the open transaction ends when it is
+	// all there is of it, and so no BEGIN. MySQL says so since 8.0.
+	alone uint64
 
 	canal *canal.Canal
 	conv  *MyEventHandler
@@ -178,7 +181,7 @@ func (r *Reader) Open(ctx context.Context, from domain.Position) error {
 	// A starting stream begins outside any transaction, whatever the last one was
 	// doing.
 	r.inTransaction, r.ddlSharesTransaction = false, false
-	r.closing, r.opened = nil, 0
+	r.closing, r.opened, r.alone = nil, 0, 0
 	if err := r.loadShapes(ctx, stored.Shapes); err != nil {
 		return err
 	}
@@ -560,9 +563,12 @@ func (r *Reader) OnGTID(header *replication.EventHeader, e mysql.BinlogGTIDEvent
 	if err := r.endWithoutXID(); err != nil {
 		return err
 	}
-	r.opened = 0
+	r.opened, r.alone = 0, 0
 	if header != nil {
 		r.opened = header.LogPos
+		if gtid, ok := e.(*replication.GTIDEvent); ok && gtid.TransactionLength > 0 {
+			r.alone = uint64(header.LogPos-header.EventSize) + gtid.TransactionLength
+		}
 	}
 	r.inTransaction = true
 	// MySQL gives every DDL canal can parse a transaction of its own.
@@ -607,7 +613,9 @@ func (r *Reader) OnDDL(header *replication.EventHeader, pos mysql.Position, e *r
 		return nil
 	}
 
-	r.blockNewKeys(decisions, string(e.Schema), string(e.Query))
+	if err := r.blockNewKeys(decisions, string(e.Schema), string(e.Query)); err != nil {
+		return err
+	}
 
 	at := time.Time{}
 	if header != nil && header.Timestamp > 0 {
@@ -809,9 +817,12 @@ func (r *Reader) OnPosSynced(header *replication.EventHeader, pos mysql.Position
 	default:
 	}
 	if r.Render != nil && (r.inTransaction || len(r.tx) > 0) && header != nil && header.EventType == replication.QUERY_EVENT {
-		commits, err := r.readStatement(pos, header)
+		commits, dropped, err := r.readStatement(pos, header)
 		if err != nil {
 			return err
+		}
+		if dropped != "" {
+			return r.OnDDL(header, pos, &replication.QueryEvent{Query: []byte(dropped), GSet: set})
 		}
 		if len(r.tx) > 0 {
 			if commits {

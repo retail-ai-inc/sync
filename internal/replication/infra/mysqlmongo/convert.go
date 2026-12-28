@@ -173,7 +173,7 @@ func (c column) convert(value interface{}) (converted, raw interface{}, err erro
 	case schema.TYPE_BINARY:
 		converted, err = c.toBinary(value)
 	default:
-		if strings.Contains(strings.ToLower(c.RawType), "blob") {
+		if c.isBlob() {
 			converted, err = c.toBinary(value)
 		} else {
 			converted, err = toText(value)

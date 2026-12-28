@@ -47,6 +47,12 @@ func (c column) keepsRaw() bool {
 	return (c.Type == schema.TYPE_DATETIME || c.Type == schema.TYPE_TIMESTAMP) && c.digits > 3
 }
 
+// isBlob reports whether a column holds bytes. The library calls it a string, as
+// it does a text.
+func (c column) isBlob() bool {
+	return c.Type == schema.TYPE_STRING && strings.Contains(strings.ToLower(c.RawType), "blob")
+}
+
 // shapeOf works out how a table's rows become documents, refusing a table they
 // cannot.
 func shapeOf(table *schema.Table, policy security.TableSecurity) (*shape, error) {
@@ -136,10 +142,11 @@ func newOrder(before, after *schema.Table) bool {
 	return !slices.Equal(kindsOf(before, before.PKColumns), kindsOf(after, after.PKColumns))
 }
 
-// lostColumn reports whether a table has no column any more of a name it had.
+// lostColumn reports whether a table has no column any more of a name it had. A
+// field of a document is another one when its letters are in another case.
 func lostColumn(before, now *schema.Table) bool {
 	return slices.ContainsFunc(before.Columns, func(had schema.TableColumn) bool {
-		return !slices.ContainsFunc(now.Columns, func(has schema.TableColumn) bool { return strings.EqualFold(had.Name, has.Name) })
+		return !slices.ContainsFunc(now.Columns, func(has schema.TableColumn) bool { return had.Name == has.Name })
 	})
 }
 
@@ -155,8 +162,8 @@ func kindsOf(table *schema.Table, columns []int) []string {
 		if kind == schema.TYPE_MEDIUM_INT {
 			kind = schema.TYPE_NUMBER
 		}
-		finer := column{TableColumn: c, digits: digitsOf(c.RawType)}.keepsRaw()
-		kinds = append(kinds, fmt.Sprintf("%s %d %t", strings.ToLower(c.Name), kind, finer))
+		col := column{TableColumn: c, digits: digitsOf(c.RawType)}
+		kinds = append(kinds, fmt.Sprintf("%s %d %t %t", c.Name, kind, col.keepsRaw(), col.isBlob()))
 	}
 	return kinds
 }

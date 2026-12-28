@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -181,26 +182,28 @@ func (r *Reader) underItsShape(e *canal.RowsEvent) (*canal.RowsEvent, *tracked, 
 	if !ok {
 		return e, nil, sameWidth(e, e.Table, e.Table.Schema, e.Table.Name)
 	}
-	if len(e.Rows) > 0 && len(e.Rows[0]) != len(at.table.Columns) &&
-		len(e.Rows[0]) == len(e.Table.Columns) {
-		// A statement the parser could not read changed the table, so the stream went
-		// past it without a word. The source's own answer fits and the kept one does not.
-		r.Logger.Warnf("[MySQL] The rows of %s no longer fit the shape kept for it, and fit the "+
-			"one the source reports now, so that one is used from here on", e.Table)
+	unfit := len(e.Rows) > 0 && len(e.Rows[0]) != len(at.table.Columns) && len(e.Rows[0]) == len(e.Table.Columns)
+	if unfit || at.shape.Gone {
+		// A statement the parser could not read changed the table, or made it again as a
+		// CREATE TABLE ... SELECT does, so the stream went past it without a word.
 		shape, err := readShape(context.Background(), r.Source, e.Table.Schema, e.Table.Name)
 		if err != nil {
 			return nil, nil, err
 		}
-		before := at.table
-		at = track(e.Table.Schema, e.Table.Name, shape)
-		if r.NewKey != nil && r.NewKey(before, at.table) {
-			return nil, nil, domain.Unrecoverable("what the rows of %s are found by was changed by a "+
-				"statement that could not be read, so its documents cannot be followed. Delete this "+
-				"task and create it again to copy the table over", e.Table)
-		}
-		r.shapes[key] = at
-		if err := r.encodeShapes(); err != nil {
-			return nil, nil, err
+		if len(shape.Columns) > 0 { // or it is gone once more, further on
+			r.Logger.Warnf("[MySQL] %s was changed by a statement that could not be read. Its rows are "+
+				"read by the shape the source reports now from here on", e.Table)
+			before := at.table
+			at = track(e.Table.Schema, e.Table.Name, shape)
+			if r.NewKey != nil && r.NewKey(before, at.table) {
+				return nil, nil, domain.Unrecoverable("what a row's document is found by was changed for %s by "+
+					"a statement that could not be read, so its documents cannot be followed. Delete this "+
+					"task and create it again to copy the table over", e.Table)
+			}
+			r.shapes[key] = at
+			if err := r.encodeShapes(); err != nil {
+				return nil, nil, err
+			}
 		}
 	}
 	if err := sameWidth(e, at.table, e.Table.Schema, e.Table.Name); err != nil {
@@ -274,14 +277,14 @@ func (t *tracked) missing(row []interface{}) string {
 // passes over those in silence, and a session can ask for them whatever the
 // server is set to. All canal says is that a statement went by, which a
 // SAVEPOINT does as well, so the source is asked what it was.
-func (r *Reader) readStatement(pos mysql.Position, header *replication.EventHeader) (commits bool, err error) {
+func (r *Reader) readStatement(pos mysql.Position, header *replication.EventHeader) (commits bool, dropped string, err error) {
 	if r.Source == nil || header.LogPos <= header.EventSize {
 		// Inside a compressed transaction, which has no place of its own. A table
 		// without transactions is never compressed, so none of these is its COMMIT.
-		return false, nil
+		return false, "", nil
 	}
-	if header.LogPos-header.EventSize == r.opened {
-		return false, nil // the BEGIN
+	if header.LogPos-header.EventSize == r.opened && uint64(header.LogPos) != r.alone {
+		return false, "", nil // the BEGIN
 	}
 	var file, kind, info string
 	var from, server, to uint64
@@ -289,11 +292,11 @@ func (r *Reader) readStatement(pos mysql.Position, header *replication.EventHead
 		strings.ReplaceAll(pos.Name, "'", "''"), header.LogPos-header.EventSize)).
 		Scan(&file, &from, &kind, &server, &to, &info)
 	if err != nil {
-		return false, fmt.Errorf("read the statement at %s:%d from the source's binlog: %w", pos.Name, header.LogPos, err)
+		return false, "", fmt.Errorf("read the statement at %s:%d from the source's binlog: %w", pos.Name, header.LogPos, err)
 	}
 	stmts, _, err := parser.New().Parse(info, "", "")
 	if err != nil {
-		return false, nil // a savepoint's name, or cut short; nothing to go by
+		return false, "", nil // a savepoint's name, or cut short; nothing to go by
 	}
 	database := ""
 	for _, stmt := range stmts {
@@ -302,6 +305,11 @@ func (r *Reader) readStatement(pos mysql.Position, header *replication.EventHead
 			database = s.DBName
 		case *ast.CommitStmt:
 			commits = true
+		case *ast.DropDatabaseStmt:
+			// canal knows it and tells nobody.
+			if strings.EqualFold(s.Name.O, r.conv.sourceDatabase) {
+				dropped = strings.TrimSpace(transactionNumber.ReplaceAllString(s.Text(), ""))
+			}
 		}
 		for _, table := range changedBy(stmt) {
 			in := table.Schema.O
@@ -309,15 +317,18 @@ func (r *Reader) readStatement(pos mysql.Position, header *replication.EventHead
 				in = database
 			}
 			if _, ours := r.shapes[strings.ToLower(table.Name.O)]; ours && strings.EqualFold(in, r.conv.sourceDatabase) {
-				return false, domain.Unrecoverable("a change to %s.%s was logged as a statement and not as "+
+				return false, "", domain.Unrecoverable("a change to %s.%s was logged as a statement and not as "+
 					"rows (binlog_format other than ROW), so what it did cannot be read. Have the "+
 					"session that made it log rows, then delete this task and create it again to copy "+
 					"the table over", in, table.Name.O)
 			}
 		}
 	}
-	return commits, nil
+	return commits, dropped, nil
 }
+
+// transactionNumber is what the server adds to a statement it shows.
+var transactionNumber = regexp.MustCompile(`\s*/\* xid=\d+ \*/\s*$`)
 
 // changedBy lists the tables an INSERT, UPDATE or DELETE may write to.
 func changedBy(stmt ast.StmtNode) []*ast.TableName {
@@ -357,6 +368,13 @@ func (r *Reader) followDDL(defaultSchema, query string) error {
 		return nil // said by the caller
 	}
 	for _, stmt := range stmts {
+		if drop, ok := stmt.(*ast.DropDatabaseStmt); ok && strings.EqualFold(drop.Name.O, r.conv.sourceDatabase) {
+			for key, at := range r.shapes {
+				kept := at.shape
+				kept.Gone = true
+				r.shapes[key] = &tracked{shape: kept, table: at.table}
+			}
+		}
 		for _, ref := range append(tableRefs(stmt), swappedWith(stmt)...) {
 			database := ref.Schema.O
 			if database == "" {
@@ -385,7 +403,7 @@ func (r *Reader) followDDL(defaultSchema, query string) error {
 			next := now
 			switch s := stmt.(type) {
 			case *ast.AlterTableStmt:
-				if ref == s.Table {
+				if ref == s.Table && !at.shape.Gone {
 					next = altered(at.shape, s)
 				}
 			case *ast.CreateTableStmt:
@@ -470,36 +488,85 @@ func TablesAt(position string) (map[string]*schema.Table, error) {
 }
 
 // blockNewKeys turns the decision to pass over a statement into a refusal where
-// it changes what the rows of its table are found by. There is one decision for
-// each statement, in their order.
-func (r *Reader) blockNewKeys(decisions []ddlDecision, defaultSchema, query string) {
+// it changes what the rows of its table are found by, or the name of a column by
+// writing it in other letters. There is one decision for each statement, in their
+// order.
+func (r *Reader) blockNewKeys(decisions []ddlDecision, defaultSchema, query string) error {
 	if r.NewKey == nil || len(r.shapes) == 0 {
-		return
+		return nil
 	}
 	stmts, _, err := parser.New().Parse(query, "", "")
 	if err != nil || len(stmts) != len(decisions) {
-		return // not parsed, so there is no decision either
+		return nil // not parsed, so there is no decision either
 	}
 	for i, stmt := range stmts {
-		alter, ok := stmt.(*ast.AlterTableStmt)
-		if !ok || decisions[i].action != ddlPass {
+		var table *ast.TableName
+		switch s := stmt.(type) {
+		case *ast.AlterTableStmt:
+			table = s.Table
+		case *ast.CreateTableStmt:
+			table = s.Table
+		}
+		if table == nil || decisions[i].action != ddlPass {
 			continue
 		}
-		database := alter.Table.Schema.O
+		database := table.Schema.O
 		if database == "" {
 			database = defaultSchema
 		}
-		at, ok := r.shapes[strings.ToLower(alter.Table.Name.O)]
+		at, ok := r.shapes[strings.ToLower(table.Name.O)]
 		if !ok || !strings.EqualFold(database, r.conv.sourceDatabase) {
 			continue
 		}
-		if r.NewKey(at.table, track(at.table.Schema, at.table.Name, altered(at.shape, alter)).table) {
+		var next tableShape
+		// Another table's columns, or those of one that was made again by a statement
+		// that could not be read: the source is asked, as followDDL does.
+		unknown := at.shape.Gone
+		switch s := stmt.(type) {
+		case *ast.AlterTableStmt:
+			next = altered(at.shape, s)
+			if !unknown && recased(at.shape, next) {
+				decisions[i].action, decisions[i].reason = ddlBlock, renamed
+				continue
+			}
+		case *ast.CreateTableStmt:
+			if !movesShape(s, s.Table, at.shape.Gone) {
+				continue
+			}
+			next = created(s)
+			unknown = len(s.Cols) == 0 || s.Select != nil
+		}
+		if unknown {
+			if next, err = readShape(context.Background(), r.Source, at.table.Schema, at.table.Name); err != nil {
+				return err
+			}
+			if len(next.Columns) == 0 {
+				continue // gone again, which the stream has yet to get to
+			}
+		}
+		if r.NewKey(at.table, track(at.table.Schema, at.table.Name, next).table) {
 			decisions[i].action = ddlBlock
 			decisions[i].reason = "changes what a row's document is found by: the columns of the primary " +
 				"key, their types or their AUTO_INCREMENT. The target needs a unique index on the new key, " +
 				"and documents that hold it as the source does"
 		}
 	}
+	return nil
+}
+
+// recased reports whether a column is still there with its name in other letters.
+// A MODIFY COLUMN does that: MySQL finds the column by any and keeps those it is
+// given.
+func recased(before, after tableShape) bool {
+	return slices.ContainsFunc(before.Columns, func(had columnShape) bool {
+		return slices.ContainsFunc(after.Columns, func(has columnShape) bool {
+			return had.Name != has.Name && strings.EqualFold(had.Name, has.Name)
+		})
+	})
+}
+
+func holdsBytes(c schema.TableColumn) bool {
+	return strings.Contains(strings.ToLower(c.RawType), "blob")
 }
 
 // sameShape reports whether two shapes read a row alike. Collations are left
@@ -511,7 +578,7 @@ func sameShape(a, b tableShape) bool {
 	}
 	for i, l := range left.Columns {
 		r := right.Columns[i]
-		if !strings.EqualFold(l.Name, r.Name) || l.Type != r.Type || l.IsUnsigned != r.IsUnsigned || l.IsAuto != r.IsAuto ||
+		if l.Name != r.Name || l.Type != r.Type || l.IsUnsigned != r.IsUnsigned || l.IsAuto != r.IsAuto ||
 			a.Columns[i].NotNull != b.Columns[i].NotNull {
 			return false
 		}
@@ -519,6 +586,10 @@ func sameShape(a, b tableShape) bool {
 		switch l.Type {
 		case schema.TYPE_ENUM, schema.TYPE_SET, schema.TYPE_DATETIME, schema.TYPE_TIMESTAMP, schema.TYPE_BINARY:
 			if l.RawType != r.RawType {
+				return false
+			}
+		case schema.TYPE_STRING: // which a BLOB is as well
+			if holdsBytes(l) != holdsBytes(r) {
 				return false
 			}
 		}

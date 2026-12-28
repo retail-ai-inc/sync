@@ -597,10 +597,14 @@ func (s *Snapshotter) changedSince(position string, changed func(before, now *sc
 func copyableKey(table *schema.Table) error {
 	for _, at := range table.PKColumns {
 		c := table.Columns[at]
+		copyable := false
 		switch c.Type {
 		case schema.TYPE_NUMBER, schema.TYPE_MEDIUM_INT, schema.TYPE_STRING, schema.TYPE_DECIMAL,
 			schema.TYPE_DATE, schema.TYPE_DATETIME, schema.TYPE_TIMESTAMP:
-		default:
+			// Where a copy stands is kept as text, which bytes are not.
+			copyable = !column{TableColumn: c}.isBlob()
+		}
+		if !copyable {
 			return domain.Unrecoverable("the primary key of %s holds %s, a %s, and a copy cannot "+
 				"be resumed from the middle of one", table, c.Name, typeName(c.RawType))
 		}

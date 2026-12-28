@@ -1,12 +1,14 @@
 package mysql
 
 import (
+	"database/sql/driver"
 	"fmt"
 	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/go-mysql-org/go-mysql/mysql"
+	"github.com/go-mysql-org/go-mysql/replication"
 	"github.com/go-mysql-org/go-mysql/schema"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
@@ -96,6 +98,12 @@ func TestAStatementThatChangesTheKeyStopsTheStreamBeforeIt(t *testing.T) {
 		"ALTER TABLE shop.orders MODIFY id BIGINT AUTO_INCREMENT":      true,
 		"ALTER TABLE elsewhere.orders MODIFY id BIGINT AUTO_INCREMENT": false,
 		"ALTER TABLE orders ADD COLUMN m INT":                          false,
+
+		"CREATE TABLE orders (id BIGINT AUTO_INCREMENT PRIMARY KEY, n INT)":               true,
+		"CREATE TABLE orders (id BIGINT PRIMARY KEY, m INT)":                              false,
+		"CREATE TABLE IF NOT EXISTS orders (id BIGINT AUTO_INCREMENT PRIMARY KEY, n INT)": false,
+		"ALTER TABLE orders MODIFY n BIGINT":                                              false,
+		"ALTER TABLE orders MODIFY N BIGINT":                                              true,
 	} {
 		r := documentReader(oneChange(""))
 		r.AllowDDL = func(string) (bool, error) { return false, nil }
@@ -106,7 +114,9 @@ func TestAStatementThatChangesTheKeyStopsTheStreamBeforeIt(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		r.blockNewKeys(decisions, "shop", text)
+		if err := r.blockNewKeys(decisions, "shop", text); err != nil {
+			t.Fatal(err)
+		}
 		if got := decisions[0].action == ddlBlock; got != want {
 			t.Errorf("%s: blocked = %t, want %t", text, got, want)
 		}
@@ -183,5 +193,40 @@ func TestATableIsReadAsTheStatementThatMadeItSays(t *testing.T) {
 		{Name: "day", Type: "int", NotNull: true}, {Name: "side", Type: "enum('C','D')", NotNull: true}}}
 	if got := created(create); !sameShape(got, want) || !reflect.DeepEqual(got.Key, want.Key) {
 		t.Errorf("shape = %+v\nwant    %+v", got, want)
+	}
+}
+
+func TestADroppedDatabaseStopsADocumentTask(t *testing.T) {
+	for text, want := range map[string]ddlAction{
+		"DROP DATABASE shop":           ddlBlock,
+		"DROP SCHEMA IF EXISTS `Shop`": ddlBlock,
+		"DROP DATABASE elsewhere":      ddlSkip,
+	} {
+		r := documentReader(oneChange(""))
+		r.shapes = map[string]*tracked{"orders": track("shop", "orders", tableShape{Columns: []columnShape{{Name: "id", Type: "int"}}})}
+		decisions, err := r.conv.planDDL("", text)
+		if err != nil || len(decisions) != 1 || decisions[0].action != want {
+			t.Errorf("%s: %+v (%v), want %v", text, decisions, err, want)
+		}
+		if err := r.followDDL("", text); err != nil || r.shapes["orders"].shape.Gone != (want == ddlBlock) {
+			t.Errorf("%s: gone = %t (%v)", text, r.shapes["orders"].shape.Gone, err)
+		}
+	}
+
+	r := documentReader(oneChange(""))
+	r.AllowDDL = func(string) (bool, error) { return false, nil }
+	r.Source = (&fakeDB{replies: []reply{{match: "SHOW BINLOG EVENTS",
+		columns: []string{"Log_name", "Pos", "Event_type", "Server_id", "End_log_pos", "Info"},
+		rows:    [][]driver.Value{{"b.1", int64(60), "Query", int64(1), int64(100), "DROP DATABASE shop /* xid=8 */"}}}}}).open(t)
+	if err := r.OnGTID(&replication.EventHeader{LogPos: 60, EventSize: 50}, &replication.GTIDEvent{TransactionLength: 90}); err != nil {
+		t.Fatal(err)
+	}
+	header := &replication.EventHeader{EventType: replication.QUERY_EVENT, LogPos: 100, EventSize: 40}
+	err := r.OnPosSynced(header, mysql.Position{Name: "b.1", Pos: 100}, nil, false)
+	if !domain.IsUnrecoverable(err) || strings.Contains(err.Error(), "xid") {
+		t.Errorf("err = %v, want the task stopped, and only the statement shown", err)
+	}
+	if len(r.out) != 0 {
+		t.Error("a position past the statement was handed over")
 	}
 }

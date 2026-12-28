@@ -74,3 +74,32 @@ func TestALargeTransactionIsWrittenInOrderWithThePositionLast(t *testing.T) {
 		}
 	}
 }
+
+func TestARefusalIsRecordedBeforeTheRunIsOverOrNotAtAll(t *testing.T) {
+	var last lastWord
+	over := make(chan struct{})
+	recorded := false
+	last.record(func() {
+		go func() { last.close(); close(over) }() // the run ends over the refusal
+		select {
+		case <-over:
+			t.Error("the run was over before the refusal was recorded")
+		case <-time.After(50 * time.Millisecond):
+		}
+		recorded = true
+	})
+	<-over
+	if !recorded {
+		t.Error("nothing was recorded")
+	}
+	late := make(chan struct{})
+	go func() {
+		defer close(late)
+		last.record(func() { t.Error("recorded once the connection was closed") })
+	}()
+	select {
+	case <-late:
+	case <-time.After(5 * time.Second):
+		t.Fatal("a stream that came later waits for good")
+	}
+}

@@ -471,6 +471,12 @@ func TestWhatChangesHowADocumentIsFound(t *testing.T) {
 	if newKey(auto, table("Id Day", "Id int auto", "Day datetime", "N int")) {
 		t.Error("a column beside the AUTO_INCREMENT one was minded, and no document is found by it")
 	}
+	if !newKey(table("Id", "Id int"), table("id", "id int")) {
+		t.Error("a key that became another field was not minded")
+	}
+	if !newKey(table("Hash", "Hash varchar(16)"), table("Hash", "Hash blob")) {
+		t.Error("a text that became bytes was not minded")
+	}
 	if !newKey(table("At", "At datetime(3)"), table("At", "At datetime(6)")) {
 		t.Error("a time finer than a document holds was not minded")
 	}
@@ -485,10 +491,10 @@ func TestAColumnThatIsGoneIsNoticed(t *testing.T) {
 		return made
 	}
 	before := table("Id", "Note")
-	if lostColumn(before, table("more", "note", "id")) {
+	if lostColumn(before, table("more", "Note", "Id")) {
 		t.Error("a column was missed that is still there")
 	}
-	if !lostColumn(before, table("Id", "Memo")) {
+	if !lostColumn(before, table("Id", "Memo")) || !lostColumn(before, table("Id", "note")) {
 		t.Error("a renamed column was not noticed")
 	}
 }

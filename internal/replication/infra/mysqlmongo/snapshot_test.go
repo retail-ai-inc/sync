@@ -5,6 +5,7 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/go-mysql-org/go-mysql/schema"
 	"go.mongodb.org/mongo-driver/v2/bson"
 
 	"github.com/retail-ai-inc/sync/internal/platform/config"
@@ -71,6 +72,13 @@ func TestAKeyACopyCannotContinueFromIsRefused(t *testing.T) {
 	table.PKColumns = []int{1}
 	if err := copyableKey(table); !errors.Is(err, domain.ErrUnrecoverable) {
 		t.Errorf("err = %v, want an enum refused: it sorts by number and compares as text", err)
+	}
+	for rawType, copies := range map[string]bool{"varchar(16)": true, "text": true, "blob": false, "TINYBLOB": false} {
+		table := &schema.Table{Schema: "shop", Name: "Files", PKColumns: []int{0}, Columns: []schema.TableColumn{
+			{Name: "Hash", Type: schema.TYPE_STRING, RawType: rawType}}}
+		if err := copyableKey(table); (err == nil) != copies {
+			t.Errorf("a key of %s: err = %v, want it accepted = %t", rawType, err, copies)
+		}
 	}
 }
 

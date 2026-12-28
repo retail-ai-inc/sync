@@ -269,7 +269,7 @@ func TestOnlyAStatementThatIsNotTheBeginIsLookedUp(t *testing.T) {
 	db := &fakeDB{replies: []reply{{match: "SHOW BINLOG EVENTS", err: errors.New("looked up")}}}
 	r := documentReader(oneChange("k"))
 	r.Source = db.open(t)
-	if err := r.OnGTID(&replication.EventHeader{LogPos: 60}, &replication.GTIDEvent{}); err != nil {
+	if err := r.OnGTID(&replication.EventHeader{LogPos: 60, EventSize: 50}, &replication.GTIDEvent{TransactionLength: 900}); err != nil {
 		t.Fatalf("OnGTID: %v", err)
 	}
 	reported(t, r, replication.QUERY_EVENT, 100)
