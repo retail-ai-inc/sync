@@ -2,11 +2,14 @@ package mysqlmongo
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/sirupsen/logrus"
+
+	"github.com/retail-ai-inc/sync/internal/replication/domain"
 )
 
 // Every task is in one process, and a panic on a goroutine that nothing guards
@@ -36,5 +39,38 @@ func TestTheSourceIsWatchedForAsLongAsTheRunLasts(t *testing.T) {
 	case <-stopped:
 	case <-time.After(5 * time.Second):
 		t.Fatal("the source is still being watched after the run has ended")
+	}
+}
+
+type applied struct {
+	batches   [][]*domain.Event
+	positions []domain.Position
+}
+
+func (a *applied) Apply(_ context.Context, runs [][]*domain.Event, pos domain.Position) (bool, error) {
+	a.batches = append(a.batches, runs...)
+	a.positions = append(a.positions, pos)
+	return true, nil
+}
+
+func TestALargeTransactionIsWrittenInOrderWithThePositionLast(t *testing.T) {
+	events := make([]*domain.Event, 2*writesPerTransaction+1)
+	for i := range events {
+		events[i] = &domain.Event{Bytes: i}
+	}
+	for name, runs := range map[string][][]*domain.Event{
+		"one run":  {events},
+		"two runs": {events[:10], events[10:]},
+	} {
+		next := &applied{}
+		if _, err := (&splitter{Next: next}).Apply(context.Background(), runs, domain.Position{Payload: "end"}); err != nil {
+			t.Fatal(err)
+		}
+		if got := slices.Concat(next.batches...); !slices.Equal(got, events) {
+			t.Errorf("%s: %d changes written, want all %d in their order", name, len(got), len(events))
+		}
+		if len(next.positions) != 3 || !next.positions[0].IsZero() || !next.positions[1].IsZero() || next.positions[2].Payload != "end" {
+			t.Errorf("%s: positions %v, want the last write alone to have one", name, next.positions)
+		}
 	}
 }

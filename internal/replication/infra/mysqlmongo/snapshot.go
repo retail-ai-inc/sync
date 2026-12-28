@@ -457,9 +457,9 @@ func readBatch(ctx context.Context, db *sql.DB, table *schema.Table, partition s
 	defer found.Close()
 
 	var rows [][]interface{}
+	cells := make([]interface{}, len(table.Columns)) // where Scan writes: the current row
 	for found.Next() {
 		row := make([]interface{}, len(table.Columns))
-		cells := make([]interface{}, len(table.Columns))
 		for i := range row {
 			cells[i] = &row[i]
 		}

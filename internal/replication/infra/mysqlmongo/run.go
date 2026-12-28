@@ -155,7 +155,12 @@ const writesPerTransaction = 2000
 type splitter struct{ Next domain.Applier }
 
 func (s *splitter) Apply(ctx context.Context, runs [][]*domain.Event, pos domain.Position) (bool, error) {
-	events := slices.Concat(runs...)
+	var events []*domain.Event
+	if len(runs) == 1 { // as StreamOrder always gives them
+		events = runs[0]
+	} else {
+		events = slices.Concat(runs...)
+	}
 	for len(events) > writesPerTransaction {
 		if _, err := s.Next.Apply(ctx, [][]*domain.Event{events[:writesPerTransaction]}, domain.Position{}); err != nil {
 			return false, fmt.Errorf("write part of a large transaction: %w", err)
