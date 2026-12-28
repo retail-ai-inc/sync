@@ -347,7 +347,7 @@ func (r *Reader) followDDL(defaultSchema, query string) error {
 		return nil // said by the caller
 	}
 	for _, stmt := range stmts {
-		for _, ref := range tableRefs(stmt) {
+		for _, ref := range append(tableRefs(stmt), swappedWith(stmt)...) {
 			database := ref.Schema.O
 			if database == "" {
 				database = defaultSchema
@@ -362,7 +362,7 @@ func (r *Reader) followDDL(defaultSchema, query string) error {
 				return err
 			}
 			next := now
-			if alter, ok := stmt.(*ast.AlterTableStmt); ok {
+			if alter, ok := stmt.(*ast.AlterTableStmt); ok && ref == alter.Table {
 				next = altered(at.shape, alter)
 				// The source's own words when they come to the same thing. When they do not,
 				// it has been altered again since and the stream has yet to get there.

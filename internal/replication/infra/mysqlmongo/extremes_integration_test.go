@@ -15,6 +15,8 @@ import (
 
 	"github.com/sirupsen/logrus"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
 	"github.com/retail-ai-inc/sync/internal/replication/domain"
 	"github.com/retail-ai-inc/sync/internal/replication/infra/checkpoint"
@@ -527,9 +529,13 @@ func TestATableItsForeignKeyChangesIsRefused(t *testing.T) {
 
 func TestTwoRowsWithinAMillisecondAreRefusedAsAKey(t *testing.T) {
 	p := newPair(t, "CREATE TABLE %s (ReadAt datetime(6) PRIMARY KEY, Reading int)", nil)
+	if _, err := p.collection.Indexes().CreateOne(context.Background(), mongo.IndexModel{
+		Keys: bson.D{{Key: "ReadAt", Value: 1}}, Options: options.Index().SetUnique(true)}); err != nil {
+		t.Fatal(err)
+	}
 	p.exec(t, "INSERT INTO "+p.table+" VALUES ('2026-01-02 03:04:05.000001', 1), ('2026-01-02 03:04:05.000002', 2)")
-	if err := p.refusal(t); !strings.Contains(err.Error(), "ReadAt") {
-		t.Errorf("err = %v, want the column named", err)
+	if err := p.refusal(t); !strings.Contains(err.Error(), "ReadAt is a datetime(6)") {
+		t.Errorf("err = %v, want the column and its precision named", err)
 	}
 	if n, err := p.collection.CountDocuments(context.Background(), bson.M{}); err != nil || n != 0 {
 		t.Errorf("%d documents (%v), want nothing written", n, err)
@@ -602,6 +608,86 @@ func TestAForeignKeyAddedWhileTheTaskRunsStopsItBeforeThePosition(t *testing.T) 
 	documents(bson.M{"Id": int64(3), "ParentId": int64(2)}, 1)
 	stop()
 	<-ended
+}
+
+// One the stream does not show is found by asking the source while the task runs.
+func TestAForeignKeyTheStreamMissedStopsTheTask(t *testing.T) {
+	db := openSource(t)
+	parent := harness.UniqueName("parent")
+	if _, err := db.Exec("CREATE TABLE " + parent + " (Id bigint PRIMARY KEY)"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = openSource(t).Exec("DROP TABLE IF EXISTS " + parent) })
+	p := newPair(t, "CREATE TABLE %s (Id bigint AUTO_INCREMENT PRIMARY KEY, ParentId bigint)", nil)
+	tables, err := describeTables(context.Background(), p.source, sourceDB, p.cfg.Mappings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.exec(t, "ALTER TABLE "+p.table+" ADD FOREIGN KEY (ParentId) REFERENCES "+parent+" (Id) ON UPDATE CASCADE")
+
+	ctx, cancel := context.WithTimeout(context.Background(), converges)
+	defer cancel()
+	ctx, r, err := takeOver(ctx, p.store())
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.tables = tables
+	logger := logrus.New()
+	logger.SetOutput(io.Discard)
+	r.watchSource(ctx, p.source, logger, 10*time.Millisecond)
+	if err := r.why(ctx.Err()); !domain.IsUnrecoverable(err) || !strings.Contains(err.Error(), "ON UPDATE CASCADE") {
+		t.Errorf("err = %v, want the task stopped for the foreign key", err)
+	}
+}
+
+// Its AUTO_INCREMENT makes one column of the key the only one rows are found by.
+func TestAKeyThatBecomesAutoIncrementStopsTheTaskUntilItsIndexIsThere(t *testing.T) {
+	p := newPair(t, "CREATE TABLE %s (Id bigint, Day int, N int, PRIMARY KEY (Id, Day))", nil)
+	indexes := p.collection.Indexes()
+	index := func(keys bson.D) {
+		t.Helper()
+		if _, err := indexes.CreateOne(context.Background(),
+			mongo.IndexModel{Keys: keys, Options: options.Index().SetUnique(true)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := indexes.DropOne(context.Background(), "Id_1"); err != nil {
+		t.Fatal(err)
+	}
+	index(bson.D{{Key: "Id", Value: 1}, {Key: "Day", Value: 1}})
+	p.exec(t, "INSERT INTO "+p.table+" VALUES (1, 1, 1), (2, 1, 1)")
+	documents := func(want int64) {
+		t.Helper()
+		harness.Eventually(t, converges, func() error {
+			if n, err := p.collection.CountDocuments(context.Background(), bson.M{}); err != nil || n != want {
+				return fmt.Errorf("%d documents (%v), want %d", n, err, want)
+			}
+			return nil
+		})
+	}
+	logger := logrus.New()
+	logger.SetOutput(io.Discard)
+	ended := make(chan error, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go func() { ended <- NewSyncer(p.cfg, logger).Start(ctx) }()
+	documents(2)
+	p.exec(t, "INSERT INTO "+p.table+" VALUES (3, 1, 1)")
+	documents(3)
+	p.exec(t, "ALTER TABLE "+p.table+" MODIFY Id bigint AUTO_INCREMENT")
+	p.exec(t, "INSERT INTO "+p.table+" VALUES (3, 2, 1)")
+	select {
+	case err := <-ended:
+		if !domain.IsUnrecoverable(err) || !strings.Contains(err.Error(), "matched to their documents") {
+			t.Fatalf("err = %v, want the task stopped for the key", err)
+		}
+	case <-time.After(converges):
+		t.Fatal("the task went on")
+	}
+	documents(3) // (3, 1) is still there and was not written over by (3, 2)
+	if err := p.refusal(t); !strings.Contains(err.Error(), "unique index on (Id)") {
+		t.Errorf("err = %v, want the missing index named", err)
+	}
 }
 
 // What a source restored from a backup looks like from here.

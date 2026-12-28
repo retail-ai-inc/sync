@@ -38,6 +38,8 @@ type run struct {
 	name  string
 	ctx   context.Context
 	end   context.CancelCauseFunc
+	// tables are those whose foreign keys are looked at while the run lasts.
+	tables []sourceTable
 }
 
 var errReplaced = errors.New("another process has taken this task over, so this one stops writing")
@@ -129,6 +131,9 @@ func (r *run) sourceFails(ctx context.Context, source *sql.DB, log logrus.FieldL
 		case <-ticker.C:
 		}
 		err := mysql.CheckLogging(ctx, source)
+		if err == nil {
+			err = refuseCascades(ctx, source, r.tables)
+		}
 		if err == nil {
 			var position string
 			if position, err = r.store.Load(ctx, ""); err == nil {

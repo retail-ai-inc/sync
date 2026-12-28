@@ -166,12 +166,18 @@ func TestOnlyAnIndexOverEveryDocumentKeepsARowToOne(t *testing.T) {
 		want  bool
 	}{
 		{"unique", index{Name: "Id_1", Key: id, Unique: true}, true},
+		{"unique as a collation sees it", index{Name: "Id_1", Key: id, Unique: true, Collation: filter}, false},
 		{"not unique", index{Name: "Id_1", Key: id}, false},
 		{"unique for some documents", index{Name: "Id_1", Key: id, Unique: true, Filter: filter}, false},
+		{"unique for documents that have the field", index{Name: "Id_1", Key: id, Unique: true, Sparse: true}, false},
 		{"unique with another field", index{Name: "x", Key: append(id, bson.E{Key: "Day", Value: 1}), Unique: true}, false},
 	} {
-		if got := hasUniqueIndex([]index{tt.index}, []string{"Id"}); got != tt.want {
+		if got := hasUniqueIndex([]index{tt.index}, []string{"Id"}, true); got != tt.want {
 			t.Errorf("%s: accepted = %v, want %v", tt.name, got, tt.want)
 		}
+	}
+	collated := index{Name: "Id_1", Key: id, Unique: true, Collation: filter}
+	if !hasUniqueIndex([]index{collated}, []string{"Id"}, false) {
+		t.Error("a collation was minded where no text is part of the key")
 	}
 }

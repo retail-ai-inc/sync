@@ -69,6 +69,8 @@ type sourceTable struct {
 	table  *schema.Table
 	shape  *shape
 	target string
+	// keepsDeleted says the task leaves alone what the source deletes.
+	keepsDeleted bool
 }
 
 // copyKey is where the copy's progress is stored, beside the task's position.
@@ -569,7 +571,7 @@ func copyableKey(table *schema.Table) error {
 			schema.TYPE_DATE, schema.TYPE_DATETIME, schema.TYPE_TIMESTAMP:
 		default:
 			return domain.Unrecoverable("the primary key of %s holds %s, a %s, and a copy cannot "+
-				"be resumed from the middle of one", table, c.Name, c.RawType)
+				"be resumed from the middle of one", table, c.Name, typeName(c.RawType))
 		}
 	}
 	return nil

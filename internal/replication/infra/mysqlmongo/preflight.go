@@ -120,19 +120,31 @@ WHERE table_schema = ? AND table_name = ?`, database, mapped.SourceTable).Scan(&
 			if err := copyableKey(table); err != nil {
 				return nil, err
 			}
-			if err := refuseCascades(ctx, source, table, mapped.AdvancedSettings.IgnoreDeleteOps); err != nil {
-				return nil, err
-			}
-			tables = append(tables, sourceTable{table: table, shape: shape, target: targetOf(mapped)})
+			tables = append(tables, sourceTable{table: table, shape: shape, target: targetOf(mapped),
+				keepsDeleted: mapped.AdvancedSettings.IgnoreDeleteOps})
 		}
 	}
-	return tables, nil
+	return tables, refuseCascades(ctx, source, tables)
 }
 
-// refuseCascades stops a task whose table is changed by its foreign keys. InnoDB
-// carries a cascade out without writing it to the binlog, so the documents would
-// go on showing what the rows were before.
-func refuseCascades(ctx context.Context, source *sql.DB, table *schema.Table, keepsDeleted bool) error {
+// refuseCascades stops a task whose tables are changed by their foreign keys.
+// InnoDB carries a cascade out without writing it to the binlog, so the documents
+// would go on showing what the rows were before.
+//
+// The stream stops at a statement that adds one. This is asked again while the
+// task runs for those the stream does not show: one added between the check at
+// the start and the position the stream begins at, or in a statement the parser
+// does not know.
+func refuseCascades(ctx context.Context, source *sql.DB, tables []sourceTable) error {
+	for _, table := range tables {
+		if err := refuseCascadesOf(ctx, source, table.table, table.keepsDeleted); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func refuseCascadesOf(ctx context.Context, source *sql.DB, table *schema.Table, keepsDeleted bool) error {
 	rows, err := source.QueryContext(ctx, `
 SELECT constraint_name, update_rule, delete_rule FROM information_schema.referential_constraints
 WHERE constraint_schema = ? AND table_name = ?`, table.Schema, table.Name)
@@ -177,10 +189,17 @@ func checkCollections(ctx context.Context, target *mongo.Database, tables []sour
 		if err != nil {
 			return fmt.Errorf("list the indexes of %s: %w", table.target, err)
 		}
-		if !hasUniqueIndex(indexes, table.shape.identityNames()) {
+		if table.shape.foundByText() && slices.ContainsFunc(indexes, index.ofCollatedCollection) {
+			return domain.Unrecoverable("the collection %s.%s has a collation, and a row of %s is "+
+				"matched to its document by a text. Two that differ only in what the collation "+
+				"passes over, such as their case, would share a document. Create it without one",
+				target.Name(), table.target, table.shape.name)
+		}
+		if !hasUniqueIndex(indexes, table.shape.identityNames(), table.shape.foundByText()) {
 			return domain.Unrecoverable("the collection %s.%s has no unique index on (%s) that covers "+
 				"every document, which is what a row of %s is matched to its document by. Create "+
-				"it first, without a partialFilterExpression",
+				"it first, without a partialFilterExpression or sparse, and without a collation when a text "+
+				"is part of it",
 				target.Name(), table.target, strings.Join(table.shape.identityNames(), ", "),
 				table.shape.name)
 		}
@@ -194,8 +213,15 @@ type index struct {
 	Name   string   `bson:"name"`
 	Key    bson.D   `bson:"key"`
 	Unique bool     `bson:"unique"`
+	Sparse bool     `bson:"sparse"`
 	Filter bson.Raw `bson:"partialFilterExpression"`
+	// Collation is absent when texts are compared byte by byte.
+	Collation bson.Raw `bson:"collation"`
 }
+
+// ofCollatedCollection reports whether this is the index on _id, which always has
+// the collation of its collection, and that has one.
+func (i index) ofCollatedCollection() bool { return i.Name == "_id_" && i.Collation != nil }
 
 func indexesOf(ctx context.Context, collection *mongo.Collection) ([]index, error) {
 	found, err := collection.Indexes().List(ctx)
@@ -209,10 +235,11 @@ func indexesOf(ctx context.Context, collection *mongo.Collection) ([]index, erro
 // hasUniqueIndex reports whether an index is unique over exactly these fields,
 // in any order, for every document. A partial one lets a batch that is copied
 // again after a stop add the rows outside its filter a second time.
-func hasUniqueIndex(indexes []index, fields []string) bool {
+func hasUniqueIndex(indexes []index, fields []string, text bool) bool {
 	for _, index := range indexes {
 		implicit := index.Name == "_id_"
-		if (!implicit && !index.Unique) || index.Filter != nil || len(index.Key) != len(fields) {
+		if (!implicit && !index.Unique) || index.Filter != nil || index.Sparse || len(index.Key) != len(fields) ||
+			(text && index.Collation != nil) {
 			continue
 		}
 		covered := true

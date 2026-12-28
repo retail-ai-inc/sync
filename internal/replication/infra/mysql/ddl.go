@@ -118,6 +118,22 @@ func tableRefs(stmt ast.StmtNode) []*ast.TableName {
 	return nil
 }
 
+// swappedWith reports the other table of an ALTER TABLE that renames one or
+// exchanges a partition with one. What was the replicated table's name is then
+// another's rows, with its foreign keys. tableRefs leaves it out, and the SQL
+// targets go by that.
+func swappedWith(stmt ast.StmtNode) []*ast.TableName {
+	var refs []*ast.TableName
+	if alter, ok := stmt.(*ast.AlterTableStmt); ok {
+		for _, spec := range alter.Specs {
+			if spec.NewTable != nil {
+				refs = append(refs, spec.NewTable)
+			}
+		}
+	}
+	return refs
+}
+
 // isDestructive reports whether a statement removes data or the structure that
 // holds it. Such a statement is never applied to the target automatically: a
 // mistaken DROP at the source would otherwise take the disaster-recovery copy
@@ -278,7 +294,7 @@ func summaryOf(stmt ast.StmtNode, defaultSchema string) string {
 		}
 	}
 	var tables []string
-	for _, ref := range tableRefs(stmt) {
+	for _, ref := range append(tableRefs(stmt), swappedWith(stmt)...) {
 		schema := ref.Schema.O
 		if schema == "" {
 			schema = defaultSchema
@@ -426,6 +442,9 @@ func (h *MyEventHandler) planDDL(defaultSchema, query string) ([]ddlDecision, er
 
 		what := summaryOf(stmt, defaultSchema) // before the names become the target's
 		refs := tableRefs(stmt)
+		if h.rowsOnly {
+			refs = append(refs, swappedWith(stmt)...)
+		}
 		if len(refs) == 0 {
 			decisions = append(decisions, ddlDecision{
 				action: ddlSkip,

@@ -40,7 +40,7 @@ func (s *shape) document(row []interface{}) (bson.D, error) {
 		if err != nil {
 			// The column and the reason, never the value: it goes to a log.
 			return nil, domain.Unrecoverable("%s.%s (%s) of the row with %s cannot be stored in "+
-				"MongoDB: %v", s.name, c.Name, c.RawType, s.describe(row), err)
+				"MongoDB: %v", s.name, c.Name, typeName(c.RawType), s.describe(row), err)
 		}
 		if c.secured {
 			value = s.protect(c, value)
@@ -103,6 +103,11 @@ func (s *shape) address(row []interface{}) (bson.D, string, error) {
 				s.name, s.columns[i].Name, err)
 		}
 		filter = append(filter, bson.E{Key: s.columns[i].Name, Value: value})
+		if text, ok := value.(string); ok {
+			// Its length, or the end of one text and the start of the next could be
+			// read as either's.
+			fmt.Fprintf(&key, "%d:", len(text))
+		}
 		fmt.Fprintf(&key, "%v\x00", value)
 	}
 	return filter, key.String(), nil

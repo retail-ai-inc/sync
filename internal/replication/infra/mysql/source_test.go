@@ -14,6 +14,7 @@ import (
 	"github.com/go-mysql-org/go-mysql/canal"
 	"github.com/go-mysql-org/go-mysql/mysql"
 	"github.com/go-mysql-org/go-mysql/replication"
+	mysqldriver "github.com/go-sql-driver/mysql"
 	"github.com/siddontang/go-log/loggers"
 	"github.com/sirupsen/logrus"
 
@@ -77,6 +78,9 @@ func TestOnlyRowsLeavingWithTheirPartitionAreKeptQuietly(t *testing.T) {
 		{"DROP TABLE orders", ddlBlock, ""},
 		{"ALTER TABLE orders DROP COLUMN email", ddlBlock, ""},
 		{"ALTER TABLE orders EXCHANGE PARTITION p01_01 WITH TABLE spare", ddlBlock, ""},
+		{"ALTER TABLE spare EXCHANGE PARTITION p01_01 WITH TABLE orders", ddlBlock, ""},
+		{"ALTER TABLE orders_new RENAME TO orders", ddlBlock, ""},
+		{"ALTER TABLE orders_new RENAME TO orders_newer", ddlSkip, "not_replicated"},
 		{"ALTER TABLE customers TRUNCATE PARTITION p01_01", ddlSkip, "not_replicated"},
 	}
 	for _, tt := range tests {
@@ -388,6 +392,7 @@ func TestTheTextOfAPassedOverStatementStaysOutOfTheLog(t *testing.T) {
 		"ALTER TABLE orders DROP COLUMN phone /* a-secret */",
 		"ALTER TABLE elsewhere ADD COLUMN phone VARCHAR(20) DEFAULT 'a-secret'",
 		"CREATE USER 'x'@'%' IDENTIFIED BY 'a-secret'",
+		"SET @x = 'a-secret'",
 		"ALTER TABLE orders NOT A STATEMENT 'a-secret'",
 	} {
 		if err := r.OnDDL(nil, mysql.Position{Name: "b.7", Pos: 400}, query(statement)); err != nil {
@@ -406,8 +411,37 @@ func TestTheTextOfAPassedOverStatementStaysOutOfTheLog(t *testing.T) {
 			t.Errorf("the log lacks %q:\n%s", want, log.String())
 		}
 	}
+	r.AllowDDL = func(string) (bool, error) { return false, errors.New("no control database") }
+	if err := r.OnDDL(nil, mysql.Position{Name: "b.7", Pos: 400}, query("TRUNCATE TABLE orders /* a-secret */")); err == nil {
+		t.Error("the task went on without its control database")
+	}
+	if strings.Contains(log.String(), "a-secret") || !strings.Contains(log.String(), "TRUNCATE TABLE shop.orders") {
+		t.Errorf("the log shows a value or lacks the statement's kind:\n%s", log.String())
+	}
 	if len(told) != 1 || told[0] != "ALTER TABLE shop.orders (TRUNCATE PARTITION) at (b.7, 400)" {
 		t.Errorf("told of %q, want the table, what was done and where", told)
+	}
+}
+
+// The error ends in the log and in an alert. The operator knows the statement, and
+// acknowledges it by its own text.
+func TestARefusalShowsNoValueOfTheStatement(t *testing.T) {
+	const statement = "ALTER TABLE orders DROP COLUMN phone, ADD COLUMN mail VARCHAR(20) DEFAULT 'a-secret' COMMENT 'a-secret' /* a-secret */"
+	r := documentReader(oneChange(""))
+	asked := ""
+	r.AllowDDL = func(text string) (bool, error) { asked = text; return false, nil }
+
+	err := r.OnDDL(nil, mysql.Position{Name: "b.7", Pos: 400}, query(statement))
+	if !errors.Is(err, domain.ErrUnrecoverable) || strings.Contains(err.Error(), "a-secret") {
+		t.Fatalf("err = %v, want the task stopped and no value shown", err)
+	}
+	for _, want := range []string{"shop.orders", "(b.7, 400)", "drop column `phone`", "ddl-acknowledgements"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("err = %v, want it to name %s", err, want)
+		}
+	}
+	if asked != statement {
+		t.Errorf("looked for an acknowledgement of %q, want the statement as it was run", asked)
 	}
 }
 
@@ -437,7 +471,25 @@ func TestAStatementCanalCannotParseStaysOutOfItsLog(t *testing.T) {
 	logger.Advanced = out
 	logger.Errorf("parse query(%s) err %v, will skip this event", "CREATE TRIGGER x 'a-secret'", errors.New("near 'a-secret'"))
 	logger.Errorf("connection lost: %v", "why")
-	if len(out.lines) != 2 || strings.Contains(out.lines[0], "a-secret") || out.lines[1] != "connection lost: why" {
+	if len(out.lines) != 2 || strings.Contains(out.lines[0], "a-secret") || !strings.Contains(out.lines[0], "CREATE TRIGGER") || out.lines[1] != "connection lost: why" {
 		t.Errorf("logged %q, want the statement left out and the other line as it was", out.lines)
+	}
+}
+
+func TestTheCertificateIsCheckedForTheHostAlone(t *testing.T) {
+	for address, want := range map[string]string{
+		"db.example:3306": "db.example", "10.0.0.1:3306": "10.0.0.1", "[2001:db8::1]:3306": "2001:db8::1", "db.example": "db.example",
+	} {
+		if got := tlsFor(&mysqldriver.Config{Addr: address, TLSConfig: "true"}).ServerName; got != want {
+			t.Errorf("%s: the certificate has to name %q, want %q", address, got, want)
+		}
+	}
+}
+
+// The SQL engines go on as before: they pass over a rename onto a mapped name.
+func TestASQLTargetStillPassesOverARenameOntoItsTable(t *testing.T) {
+	h := newHandler(t, nil, mapTable("orders", "orders"))
+	if got := plan(t, h, "ALTER TABLE orders_new RENAME TO orders"); got.action != ddlSkip {
+		t.Errorf("action = %v, want it as it was", got.action)
 	}
 }

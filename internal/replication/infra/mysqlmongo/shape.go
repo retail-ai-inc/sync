@@ -186,6 +186,21 @@ func (s *shape) secure(primaryKey []int) error {
 	return nil
 }
 
+// foundByText reports whether a text is part of what a document is found by.
+func (s *shape) foundByText() bool {
+	return slices.ContainsFunc(s.identity, func(i int) bool { return s.columns[i].Type == schema.TYPE_STRING })
+}
+
+// typeName is a column's type without the values an ENUM or a SET may take, for
+// an error: they are written by whoever made the table, as a default is.
+func typeName(rawType string) string {
+	name, _, _ := strings.Cut(rawType, "(")
+	if strings.EqualFold(name, "enum") || strings.EqualFold(name, "set") {
+		return name
+	}
+	return rawType
+}
+
 func (s *shape) identityNames() []string {
 	names := make([]string, len(s.identity))
 	for i, at := range s.identity {
@@ -219,14 +234,14 @@ func digitsOf(rawType string) int {
 func labelsOf(rawType string) ([]string, error) {
 	open := strings.IndexByte(rawType, '(')
 	if open < 0 {
-		return nil, fmt.Errorf("%q lists none", rawType)
+		return nil, fmt.Errorf("its type lists none")
 	}
 
 	var labels []string
 	rest := rawType[open+1:]
 	for {
 		if !strings.HasPrefix(rest, "'") {
-			return nil, fmt.Errorf("%q does not read as a list of quoted values", rawType)
+			return nil, fmt.Errorf("its type does not read as a list of quoted values")
 		}
 		rest = rest[1:]
 
@@ -234,7 +249,7 @@ func labelsOf(rawType string) ([]string, error) {
 		for {
 			end := strings.IndexByte(rest, '\'')
 			if end < 0 {
-				return nil, fmt.Errorf("%q ends inside a value", rawType)
+				return nil, fmt.Errorf("its type ends inside a value")
 			}
 			label.WriteString(rest[:end])
 			rest = rest[end+1:]

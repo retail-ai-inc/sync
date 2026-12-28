@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net"
 	"regexp"
 	"strconv"
 	"strings"
@@ -322,12 +323,18 @@ func (r *Reader) canalConfig(ctx context.Context) (*canal.Config, error) {
 
 // withoutStatements is canal's own log for a task with Render. canal passes over
 // a statement it cannot parse, a CREATE TRIGGER for one, and writes all of it out
-// before this reader is told of anything; see named.
+// before this reader is told of anything; see named. Its first two words stay.
 type withoutStatements struct{ loggers.Advanced }
+
+var leadingWords = regexp.MustCompile(`^\s*[A-Za-z]+(?:\s+[A-Za-z]+\b)?`)
 
 func (l withoutStatements) Errorf(format string, args ...interface{}) {
 	if strings.HasPrefix(format, "parse query(") {
-		l.Error("a statement that could not be parsed is passed over")
+		kind := ""
+		if len(args) > 0 {
+			kind = leadingWords.FindString(fmt.Sprintf("%s", args[0]))
+		}
+		l.Advanced.Errorf("a statement that could not be parsed is passed over: %q and more", kind)
 		return
 	}
 	l.Advanced.Errorf(format, args...)
@@ -604,7 +611,9 @@ func (r *Reader) OnDDL(header *replication.EventHeader, pos mysql.Position, e *r
 		switch decision.action {
 		case ddlNotSchema:
 			// Dropped without being counted; see notASchemaChange.
-			r.Logger.Debugf("[MySQL][DDL] Not a schema change, dropping %q", e.Query)
+			if r.Render == nil {
+				r.Logger.Debugf("[MySQL][DDL] Not a schema change, dropping %q", e.Query)
+			}
 		case ddlSkip:
 			// Not a refusal: the statement is none of this task's business, and
 			// nothing stopped. Counting it as one buried the number that means
@@ -635,8 +644,13 @@ func (r *Reader) OnDDL(header *replication.EventHeader, pos mysql.Position, e *r
 			// A refusal nobody can see is a decision nobody can audit. Debezium has no
 			// equivalent because it propagates whatever it is told to.
 			metrics.CountSchemaRefused(r.Labels, "blocked")
-			// The one place that shows the statement of a task with Render as well: the
-			// operator has to send back its exact text.
+			if r.Render != nil {
+				return domain.Unrecoverable("refusing to replicate %s, %q: it %s. Replication has "+
+					"stopped so the change can be dealt with on the target deliberately. Do that, then "+
+					"POST the statement as it was run on the source, with the values left out here, to "+
+					"/api/sync/%d/ddl-acknowledgements to let this task past it once",
+					r.named(e, decision, pos), parser.Normalize(string(e.Query), "ON"), decision.reason, r.Config.ID)
+			}
 			return domain.Unrecoverable(
 				"refusing to replicate %q: it %s. Replication has stopped so the change "+
 					"can be made on the target deliberately. Make it there, then POST the "+
@@ -975,9 +989,9 @@ func cipherOf(ctx context.Context, db *sql.DB) (string, error) {
 func tlsFor(cfg *mysqldriver.Config) *tls.Config {
 	switch strings.ToLower(cfg.TLSConfig) {
 	case "true":
-		host := cfg.Addr
-		if i := strings.LastIndex(host, ":"); i > 0 {
-			host = host[:i]
+		host, _, err := net.SplitHostPort(cfg.Addr)
+		if err != nil {
+			host = cfg.Addr // names no port
 		}
 		return &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}
 	case "skip-verify":

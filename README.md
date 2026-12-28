@@ -74,7 +74,7 @@ Create standalone databases outside of your production database servers with the
   - A target MySQL or MariaDB instance with write permissions.
 - For MySQL to MongoDB:
   - A MySQL source as above, with `binlog_row_image=FULL` and `gtid_mode=ON`.
-  - A MongoDB target that is a replica set or a sharded cluster. Each collection must already exist, with a unique index on the source table's auto-increment column (or on its whole primary key when it has none). The index must not be partial.
+  - A MongoDB target that is a replica set or a sharded cluster. Each collection must already exist, with a unique index on the source table's auto-increment column (or on its whole primary key when it has none). The index must cover every document: not partial and not sparse. When that key holds a text, neither the collection nor the index may have a collation.
 - For PostgreSQL sources:
   - A PostgreSQL instance with logical replication enabled and a replication slot created.
   - A target PostgreSQL instance with write permissions.
@@ -158,8 +158,8 @@ Upon restart, the tool resumes from the stored state (resume token for MongoDB, 
     GRANT SELECT ON shop.* TO 'sync'@'%';
     GRANT CREATE, INSERT, UPDATE, DELETE ON shop._sync_direction_lock TO 'sync'@'%';
     ```
-  - Emptying or dropping a partition on the source is passed over and logged; the documents stay. Truncating or dropping the table, dropping or renaming a column, and exchanging a partition stop the task.
-  - Do not empty or drop partitions until the first copy has finished: rows cleared before the copy reaches them are in neither the copy nor the binlog. Rows removed with `DELETE` meanwhile are kept, and reorganizing partitions is safe.
+  - Emptying or dropping a partition on the source is passed over and logged; the documents stay. Truncating, dropping or renaming the table, putting another in its place, dropping or renaming a column, and exchanging a partition stop the task. The error shows the statement without its values. Once the target is dealt with, `POST /api/sync/{id}/ddl-acknowledgements` with `{"statement": "..."}`, its text as it was run, lets the task past it once.
+  - Do not empty or drop partitions until the first copy has finished: rows cleared before the copy reaches them are in neither the copy nor the binlog. Rows removed by `ON DELETE CASCADE` meanwhile are lost to it in the same way. Rows removed with `DELETE` are kept, and reorganizing partitions is safe.
   - A column added with a default reaches a document with the next change to its row. To give it to the older ones: `db.orders.updateMany({memo: {$exists: false}}, {$set: {memo: "none"}})`.
   - A source transaction of more than 2,000 rows is written as several on the target, so a reader there can see part of it for a while.
   - These stop the task, because the binlog does not hold enough to follow them: a session that logs statements or partial rows (`binlog_format`, `binlog_row_image`), rows changed in an XA transaction, a foreign key that changes the table's own rows (`CASCADE`, `SET NULL`; also one added while the task runs), and a source restored to an earlier time.

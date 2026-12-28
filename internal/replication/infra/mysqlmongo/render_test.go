@@ -164,3 +164,17 @@ func TestAWriteIsNamedByTheKeyOfItsRow(t *testing.T) {
 		t.Errorf("rowOf = %q, want %q", got, want)
 	}
 }
+
+// The unique index was checked over the columns rows were found by at the start.
+func TestATableWhoseRowsAreFoundByOtherColumnsStopsTheTask(t *testing.T) {
+	r := rendererTo(&bytes.Buffer{}, false)
+	renderRows(t, r, canal.InsertAction, line(1, "2026-01-01"))
+
+	changed := ledgerLines()
+	changed.Columns[0].IsAuto = false
+	_, err := r.render(&canal.RowsEvent{Table: changed, Action: canal.InsertAction,
+		Rows: [][]interface{}{line(1, "2026-01-02")}}, true)
+	if !domain.IsUnrecoverable(err) || !strings.Contains(err.Error(), "(Id, BookedOn)") {
+		t.Errorf("err = %v, want the task stopped with both keys named", err)
+	}
+}

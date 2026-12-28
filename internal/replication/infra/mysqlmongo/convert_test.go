@@ -394,3 +394,40 @@ func TestAKeyFinerThanAMongoDBDateIsRefused(t *testing.T) {
 	keyedByID.Columns[0].IsAuto = true
 	shapeFor(t, keyedByID, security.TableSecurity{})
 }
+
+func TestTheValuesOfAnEnumStayOutOfAnError(t *testing.T) {
+	table := ledgerLines()
+	s := shapeFor(t, table, security.TableSecurity{})
+	_, err := s.document([]interface{}{int64(1), int64(9), "1.0", "2026-01-01", nil})
+	if err == nil || !strings.Contains(err.Error(), "Direction (enum)") || strings.Contains(err.Error(), "DEBIT") {
+		t.Errorf("err = %v, want the column and its kind without its values", err)
+	}
+	if _, err := labelsOf("enum('a-secret'"); err != nil && strings.Contains(err.Error(), "a-secret") {
+		t.Errorf("err = %v, shows a value", err)
+	}
+	for raw, want := range map[string]string{"enum('a')": "enum", "SET('a')": "SET", "datetime(6)": "datetime(6)"} {
+		if got := typeName(raw); got != want {
+			t.Errorf("typeName(%q) = %q, want %q", raw, got, want)
+		}
+	}
+}
+
+// Taken for one row, its old document would be left behind when the key changes.
+func TestTwoTextKeysAreNotTakenForOne(t *testing.T) {
+	table := &schema.Table{Schema: "shop", Name: "Codes"}
+	table.AddColumn("A", "varchar(9)", "utf8mb4_bin", "")
+	table.AddColumn("B", "varchar(9)", "utf8mb4_bin", "")
+	table.PKColumns = []int{0, 1}
+	s := shapeFor(t, table, security.TableSecurity{})
+	_, one, err := s.address([]interface{}{"x\x00y", "z"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, other, err := s.address([]interface{}{"x", "y\x00z"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if one == other {
+		t.Errorf("both are %q", one)
+	}
+}

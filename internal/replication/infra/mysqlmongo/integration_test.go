@@ -804,6 +804,26 @@ func TestATargetThatIsNotReadyIsRefused(t *testing.T) {
 			t.Errorf("err = %v", err)
 		}
 	})
+	t.Run("a text key in a collection that passes over case", func(t *testing.T) {
+		p := newPair(t, "CREATE TABLE %s (Code varchar(20) COLLATE utf8mb4_bin PRIMARY KEY, N int)", nil)
+		p.exec(t, "INSERT INTO "+p.table+" VALUES ('a', 1), ('A', 2)")
+		if err := p.collection.Drop(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		loose := &options.Collation{Locale: "en", Strength: 2}
+		if err := p.target.CreateCollection(context.Background(), p.table,
+			options.CreateCollection().SetCollation(loose)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := p.collection.Indexes().CreateOne(context.Background(), mongo.IndexModel{
+			Keys: bson.D{{Key: "Code", Value: 1}}, Options: options.Index().SetUnique(true).
+				SetCollation(&options.Collation{Locale: "simple"})}); err != nil {
+			t.Fatal(err)
+		}
+		if err := p.refusal(t); !strings.Contains(err.Error(), "has a collation") {
+			t.Errorf("err = %v", err)
+		}
+	})
 	t.Run("a unique index over some documents", func(t *testing.T) {
 		p := newPair(t, ledger, nil)
 		if err := p.collection.Indexes().DropOne(context.Background(), "Id_1"); err != nil {
