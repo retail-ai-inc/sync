@@ -124,6 +124,28 @@ func identityOf(table *schema.Table) []int {
 	return append([]int(nil), table.PKColumns...)
 }
 
+// newKey reports whether the documents of a table are found by something else
+// after a change to it: other columns, or values of another kind.
+func newKey(before, after *schema.Table) bool {
+	return !slices.Equal(keyKinds(before), keyKinds(after))
+}
+
+// keyKinds names the columns of a table's identity and what their values become.
+// A wider integer or a longer text is still the same value.
+func keyKinds(table *schema.Table) []string {
+	var kinds []string
+	for _, i := range identityOf(table) {
+		c := table.Columns[i]
+		kind := c.Type
+		if kind == schema.TYPE_MEDIUM_INT {
+			kind = schema.TYPE_NUMBER
+		}
+		finer := column{TableColumn: c, digits: digitsOf(c.RawType)}.keepsRaw()
+		kinds = append(kinds, fmt.Sprintf("%s %d %t", strings.ToLower(c.Name), kind, finer))
+	}
+	return kinds
+}
+
 // The kinds of field security rule.
 const (
 	masked    = "masked"

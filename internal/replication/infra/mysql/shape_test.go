@@ -6,9 +6,13 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/go-mysql-org/go-mysql/mysql"
+	"github.com/go-mysql-org/go-mysql/schema"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	_ "github.com/pingcap/tidb/pkg/parser/test_driver"
+
+	"github.com/retail-ai-inc/sync/internal/replication/domain"
 )
 
 func TestAnAlterMovesAShapeAsMySQLWould(t *testing.T) {
@@ -81,5 +85,49 @@ func TestAnIntegerIsReadWithItsOwnColumnsSign(t *testing.T) {
 			t.Errorf("%s: %s, want %s", shape.Columns[i].Type, fmt.Sprintf("%T(%v)", got, got),
 				fmt.Sprintf("%T(%v)", want[i], want[i]))
 		}
+	}
+}
+
+func TestAStatementThatChangesTheKeyStopsTheStreamBeforeIt(t *testing.T) {
+	shape := tableShape{Key: []string{"id"}, Columns: []columnShape{
+		{Name: "id", Type: "bigint", NotNull: true}, {Name: "n", Type: "int"}}}
+	for text, want := range map[string]bool{
+		"ALTER TABLE orders MODIFY id BIGINT AUTO_INCREMENT":           true,
+		"ALTER TABLE shop.orders MODIFY id BIGINT AUTO_INCREMENT":      true,
+		"ALTER TABLE elsewhere.orders MODIFY id BIGINT AUTO_INCREMENT": false,
+		"ALTER TABLE orders ADD COLUMN m INT":                          false,
+	} {
+		r := documentReader(oneChange(""))
+		r.AllowDDL = func(string) (bool, error) { return false, nil }
+		r.shapes = map[string]*tracked{"orders": track("shop", "orders", shape)}
+		r.NewKey = func(before, after *schema.Table) bool { return before.Columns[0].IsAuto != after.Columns[0].IsAuto }
+
+		decisions, err := r.conv.planDDL("shop", text)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.blockNewKeys(decisions, "shop", text)
+		if got := decisions[0].action == ddlBlock; got != want {
+			t.Errorf("%s: blocked = %t, want %t", text, got, want)
+		}
+		if !want {
+			continue
+		}
+		if err := r.OnDDL(nil, mysql.Position{Name: "b.7", Pos: 400}, query(text)); !domain.IsUnrecoverable(err) {
+			t.Errorf("%s: err = %v, want the task stopped", text, err)
+		}
+		if r.shapes["orders"].table.Columns[0].IsAuto {
+			t.Errorf("%s: the shape moved past a statement that was refused", text)
+		}
+	}
+}
+
+// The source's answer is of now, and may be ahead of the statement.
+func TestAnAutoIncrementOfLaterIsNotTakenForNow(t *testing.T) {
+	now := tableShape{Key: []string{"id"}, Columns: []columnShape{{Name: "id", Type: "bigint", NotNull: true}}}
+	later := tableShape{Key: []string{"id"}, Columns: []columnShape{
+		{Name: "id", Type: "bigint", NotNull: true, Extra: "auto_increment"}}}
+	if sameShape(now, later) {
+		t.Error("the two were taken for one")
 	}
 }

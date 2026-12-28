@@ -187,7 +187,13 @@ func (r *Reader) underItsShape(e *canal.RowsEvent) (*canal.RowsEvent, *tracked, 
 		if err != nil {
 			return nil, nil, err
 		}
+		before := at.table
 		at = track(e.Table.Schema, e.Table.Name, shape)
+		if r.NewKey != nil && r.NewKey(before, at.table) {
+			return nil, nil, domain.Unrecoverable("what the rows of %s are found by was changed by a "+
+				"statement that could not be read, so its documents cannot be followed. Delete this "+
+				"task and create it again to copy the table over", e.Table)
+		}
 		r.shapes[key] = at
 		if err := r.encodeShapes(); err != nil {
 			return nil, nil, err
@@ -379,6 +385,39 @@ func (r *Reader) followDDL(defaultSchema, query string) error {
 	return r.encodeShapes()
 }
 
+// blockNewKeys turns the decision to pass over a statement into a refusal where
+// it changes what the rows of its table are found by. There is one decision for
+// each statement, in their order.
+func (r *Reader) blockNewKeys(decisions []ddlDecision, defaultSchema, query string) {
+	if r.NewKey == nil || len(r.shapes) == 0 {
+		return
+	}
+	stmts, _, err := parser.New().Parse(query, "", "")
+	if err != nil || len(stmts) != len(decisions) {
+		return // not parsed, so there is no decision either
+	}
+	for i, stmt := range stmts {
+		alter, ok := stmt.(*ast.AlterTableStmt)
+		if !ok || decisions[i].action != ddlPass {
+			continue
+		}
+		database := alter.Table.Schema.O
+		if database == "" {
+			database = defaultSchema
+		}
+		at, ok := r.shapes[strings.ToLower(alter.Table.Name.O)]
+		if !ok || !strings.EqualFold(database, r.conv.sourceDatabase) {
+			continue
+		}
+		if r.NewKey(at.table, track(at.table.Schema, at.table.Name, altered(at.shape, alter)).table) {
+			decisions[i].action = ddlBlock
+			decisions[i].reason = "changes what a row's document is found by: the columns of the primary " +
+				"key, their types or their AUTO_INCREMENT. The target needs a unique index on the new key, " +
+				"and documents that hold it as the source does"
+		}
+	}
+}
+
 // sameShape reports whether two shapes read a row alike. Collations are left
 // out: a statement that names none takes the table's, which it does not repeat.
 func sameShape(a, b tableShape) bool {
@@ -388,7 +427,7 @@ func sameShape(a, b tableShape) bool {
 	}
 	for i, l := range left.Columns {
 		r := right.Columns[i]
-		if !strings.EqualFold(l.Name, r.Name) || l.Type != r.Type || l.IsUnsigned != r.IsUnsigned ||
+		if !strings.EqualFold(l.Name, r.Name) || l.Type != r.Type || l.IsUnsigned != r.IsUnsigned || l.IsAuto != r.IsAuto ||
 			a.Columns[i].NotNull != b.Columns[i].NotNull {
 			return false
 		}

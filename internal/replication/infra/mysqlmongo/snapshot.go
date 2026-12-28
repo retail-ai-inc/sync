@@ -130,6 +130,9 @@ func (s *Snapshotter) Pin(ctx context.Context) (domain.Position, error) {
 	if err != nil {
 		return domain.Position{}, err
 	}
+	if err := s.sameKeys(ctx); err != nil {
+		return domain.Position{}, err
+	}
 	s.state.Position = pinned.Payload
 	if err := s.save(ctx); err != nil {
 		return domain.Position{}, err
@@ -559,6 +562,22 @@ func keyValues(table *schema.Table, after []string) ([]interface{}, error) {
 		}
 	}
 	return values, nil
+}
+
+// sameKeys fails, for the task to start over, when a table's key was changed
+// between the checks and the position the stream begins at. The stream does not
+// show that statement.
+func (s *Snapshotter) sameKeys(ctx context.Context) error {
+	for _, checked := range s.Tables {
+		now, err := schema.NewTableFromSqlDB(s.Source, checked.table.Schema, checked.table.Name)
+		if err != nil {
+			return fmt.Errorf("read the shape of %s: %w", checked.table, err)
+		}
+		if newKey(checked.table, now) {
+			return fmt.Errorf("the primary key of %s was changed while the task was starting", checked.table)
+		}
+	}
+	return nil
 }
 
 // copyableKey reports whether a table can be read in primary key order from any

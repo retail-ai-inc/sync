@@ -1,7 +1,6 @@
 package mysqlmongo
 
 import (
-	"slices"
 	"strings"
 
 	"github.com/go-mysql-org/go-mysql/canal"
@@ -196,13 +195,6 @@ func (r *renderer) shapeFor(table *schema.Table) (*shape, error) {
 	built, err := shapeOf(table, policyFor(r.Mappings, table))
 	if err != nil {
 		return nil, err
-	}
-	if before, ok := r.shapes[name]; ok && !slices.Equal(before.shape.identityNames(), built.identityNames()) {
-		// The index that was checked is over the columns of before.
-		return nil, domain.Unrecoverable("rows of %s were matched to their documents by (%s) and now "+
-			"are by (%s), because its primary key or its AUTO_INCREMENT was changed. Give the "+
-			"collection a unique index on the new ones, then start the task again", name,
-			strings.Join(before.shape.identityNames(), ", "), strings.Join(built.identityNames(), ", "))
 	}
 	if r.shapes == nil {
 		r.shapes = map[string]shapeAt{}

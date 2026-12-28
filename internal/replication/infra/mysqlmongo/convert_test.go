@@ -431,3 +431,47 @@ func TestTwoTextKeysAreNotTakenForOne(t *testing.T) {
 		t.Errorf("both are %q", one)
 	}
 }
+
+func TestWhatChangesHowADocumentIsFound(t *testing.T) {
+	table := func(key string, columns ...string) *schema.Table {
+		made := &schema.Table{Schema: "shop", Name: "Lines"}
+		for i, c := range columns {
+			name, rest, _ := strings.Cut(c, " ")
+			kind, auto := strings.CutSuffix(rest, " auto")
+			extra := ""
+			if auto {
+				extra = "auto_increment"
+			}
+			made.AddColumn(name, kind, "", extra)
+			if strings.Contains(key, name) {
+				made.PKColumns = append(made.PKColumns, i)
+			}
+		}
+		return made
+	}
+	before := table("Id Day", "Id int", "Day date", "N int")
+	for name, tt := range map[string]struct {
+		after *schema.Table
+		want  bool
+	}{
+		"the same":              {table("Id Day", "Id int", "Day date", "N int"), false},
+		"a column added":        {table("Id Day", "M int", "Id int", "Day date", "N int"), false},
+		"another column's type": {table("Id Day", "Id int", "Day date", "N varchar(9)"), false},
+		"a wider integer":       {table("Id Day", "Id bigint", "Day date", "N int"), false},
+		"a medium integer":      {table("Id Day", "Id mediumint", "Day date", "N int"), false},
+		"AUTO_INCREMENT":        {table("Id Day", "Id int auto", "Day date", "N int"), true},
+		"a text":                {table("Id Day", "Id varchar(9)", "Day date", "N int"), true},
+		"another column":        {table("Id N", "Id int", "Day date", "N int"), true},
+	} {
+		if got := newKey(before, tt.after); got != tt.want {
+			t.Errorf("%s: %t, want %t", name, got, tt.want)
+		}
+	}
+	auto := table("Id Day", "Id int auto", "Day date", "N int")
+	if newKey(auto, table("Id Day", "Id int auto", "Day datetime", "N int")) {
+		t.Error("a column beside the AUTO_INCREMENT one was minded, and no document is found by it")
+	}
+	if !newKey(table("At", "At datetime(3)"), table("At", "At datetime(6)")) {
+		t.Error("a time finer than a document holds was not minded")
+	}
+}

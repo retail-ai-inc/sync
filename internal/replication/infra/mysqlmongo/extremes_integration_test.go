@@ -640,53 +640,148 @@ func TestAForeignKeyTheStreamMissedStopsTheTask(t *testing.T) {
 	}
 }
 
-// Its AUTO_INCREMENT makes one column of the key the only one rows are found by.
-func TestAKeyThatBecomesAutoIncrementStopsTheTaskUntilItsIndexIsThere(t *testing.T) {
-	p := newPair(t, "CREATE TABLE %s (Id bigint, Day int, N int, PRIMARY KEY (Id, Day))", nil)
-	indexes := p.collection.Indexes()
-	index := func(keys bson.D) {
+// ofTwo is a table whose rows are found by two columns, until one of them gets
+// an AUTO_INCREMENT.
+func ofTwo(t *testing.T) (p *pair, uniqueOver func(columns ...string)) {
+	t.Helper()
+	p = newPair(t, "CREATE TABLE %s (Id bigint, Day int, N int, PRIMARY KEY (Id, Day))", nil)
+	if err := p.collection.Indexes().DropOne(context.Background(), "Id_1"); err != nil {
+		t.Fatal(err)
+	}
+	uniqueOver = func(columns ...string) {
 		t.Helper()
-		if _, err := indexes.CreateOne(context.Background(),
+		keys := bson.D{}
+		for _, c := range columns {
+			keys = append(keys, bson.E{Key: c, Value: 1})
+		}
+		if _, err := p.collection.Indexes().CreateOne(context.Background(),
 			mongo.IndexModel{Keys: keys, Options: options.Index().SetUnique(true)}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := indexes.DropOne(context.Background(), "Id_1"); err != nil {
-		t.Fatal(err)
-	}
-	index(bson.D{{Key: "Id", Value: 1}, {Key: "Day", Value: 1}})
-	p.exec(t, "INSERT INTO "+p.table+" VALUES (1, 1, 1), (2, 1, 1)")
-	documents := func(want int64) {
-		t.Helper()
-		harness.Eventually(t, converges, func() error {
-			if n, err := p.collection.CountDocuments(context.Background(), bson.M{}); err != nil || n != want {
-				return fmt.Errorf("%d documents (%v), want %d", n, err, want)
-			}
-			return nil
-		})
-	}
-	logger := logrus.New()
-	logger.SetOutput(io.Discard)
-	ended := make(chan error, 1)
+	uniqueOver("Id", "Day")
+	return p, uniqueOver
+}
+
+// run starts the task once, and waits until these documents are there and a
+// position is.
+func (p *pair) run(t *testing.T, want ...bson.M) (ended chan error, stop func()) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
+	logger := logrus.New()
+	logger.SetOutput(io.Discard)
+	ended = make(chan error, 1)
 	go func() { ended <- NewSyncer(p.cfg, logger).Start(ctx) }()
-	documents(2)
+	p.holds(t, want...)
+	harness.Eventually(t, converges, func() error {
+		position, err := p.store().Load(context.Background(), "")
+		if err == nil && position == "" {
+			err = errors.New("no position is recorded yet")
+		}
+		return err
+	})
+	return ended, cancel
+}
+
+// holds waits until the collection has these documents and no others.
+func (p *pair) holds(t *testing.T, want ...bson.M) {
+	t.Helper()
+	harness.Eventually(t, converges, func() error {
+		all, err := p.collection.CountDocuments(context.Background(), bson.M{})
+		if err != nil || all != int64(len(want)) {
+			return fmt.Errorf("%d documents (%v), want %d", all, err, len(want))
+		}
+		for _, one := range want {
+			if n, err := p.collection.CountDocuments(context.Background(), one); err != nil || n != 1 {
+				return fmt.Errorf("%d documents with %v (%v), want one", n, one, err)
+			}
+		}
+		return nil
+	})
+}
+
+// No row of the table comes between the start and the statement, so nothing but
+// the statement itself tells of it.
+func TestAKeyThatChangesStopsTheTaskBeforeARowIsWrittenOver(t *testing.T) {
+	t.Setenv("SYNC_DB_PATH", filepath.Join(t.TempDir(), "sync.db"))
+	p, _ := ofTwo(t)
 	p.exec(t, "INSERT INTO "+p.table+" VALUES (3, 1, 1)")
-	documents(3)
+	ended, _ := p.run(t, bson.M{"Id": 3, "Day": 1})
+
 	p.exec(t, "ALTER TABLE "+p.table+" MODIFY Id bigint AUTO_INCREMENT")
-	p.exec(t, "INSERT INTO "+p.table+" VALUES (3, 2, 1)")
+	p.exec(t, "INSERT INTO "+p.table+" VALUES (3, 2, 2)")
 	select {
 	case err := <-ended:
-		if !domain.IsUnrecoverable(err) || !strings.Contains(err.Error(), "matched to their documents") {
+		if !domain.IsUnrecoverable(err) || !strings.Contains(err.Error(), "what a row's document is found by") {
 			t.Fatalf("err = %v, want the task stopped for the key", err)
 		}
 	case <-time.After(converges):
 		t.Fatal("the task went on")
 	}
-	documents(3) // (3, 1) is still there and was not written over by (3, 2)
+	p.holds(t, bson.M{"Id": 3, "Day": 1, "N": 1})
 	if err := p.refusal(t); !strings.Contains(err.Error(), "unique index on (Id)") {
 		t.Errorf("err = %v, want the missing index named", err)
+	}
+}
+
+// The source is two changes ahead, with rows before, between and after them.
+// Once the target is ready and the statement acknowledged, one start is enough.
+func TestAChangedKeyIsFollowedOnceItIsAcknowledged(t *testing.T) {
+	t.Setenv("SYNC_DB_PATH", filepath.Join(t.TempDir(), "sync.db"))
+	p, uniqueOver := ofTwo(t)
+	p.exec(t, "INSERT INTO "+p.table+" VALUES (1, 1, 1)")
+	ended, stop := p.run(t, bson.M{"Id": 1})
+	stop()
+	<-ended
+
+	p.exec(t, "INSERT INTO "+p.table+" VALUES (2, 1, 2)")
+	p.exec(t, "ALTER TABLE "+p.table+" ADD COLUMN Note varchar(9)")
+	p.exec(t, "INSERT INTO "+p.table+" VALUES (3, 1, 3, 'a')")
+	change := "ALTER TABLE " + p.table + " MODIFY Id bigint AUTO_INCREMENT"
+	p.exec(t, change)
+	p.exec(t, "INSERT INTO "+p.table+" VALUES (4, 1, 4, 'b')")
+	uniqueOver("Id")
+	if err := p.refusal(t); !strings.Contains(err.Error(), "what a row's document is found by") {
+		t.Fatalf("err = %v, want the task stopped at the second statement", err)
+	}
+	if n, err := p.collection.CountDocuments(context.Background(), bson.M{"Id": 4}); err != nil || n != 0 {
+		t.Fatalf("%d documents of the row after the statement (%v), want none", n, err)
+	}
+
+	if _, err := ddlack.Add(context.Background(), p.cfg.ID, change, "an operator"); err != nil {
+		t.Fatal(err)
+	}
+	ended, stop = p.run(t, bson.M{"Id": 1}, bson.M{"Id": 2}, bson.M{"Id": 3, "Note": "a"}, bson.M{"Id": 4, "Note": "b"})
+	stop()
+	if err := <-ended; domain.IsUnrecoverable(err) {
+		t.Errorf("err = %v, want no other stop", err)
+	}
+}
+
+// The stream begins after it and does not show it.
+func TestAKeyChangedWhileTheTaskStartsMakesItStartOver(t *testing.T) {
+	p, _ := ofTwo(t)
+	tables, err := describeTables(context.Background(), p.source, sourceDB, p.cfg.Mappings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.exec(t, "ALTER TABLE "+p.table+" MODIFY Id bigint AUTO_INCREMENT")
+
+	ctx, r, err := takeOver(context.Background(), p.store())
+	if err != nil {
+		t.Fatal(err)
+	}
+	asSource := p.cfg
+	asSource.Type = "mysql"
+	logger := logrus.New()
+	logger.SetOutput(io.Discard)
+	s := &Snapshotter{Config: asSource, Source: p.source, Target: p.target, Tables: tables, Progress: r, Logger: logger}
+	if _, err := s.Pin(ctx); err == nil || domain.IsUnrecoverable(err) || !strings.Contains(err.Error(), "while the task was starting") {
+		t.Errorf("err = %v, want one the task starts over for", err)
+	}
+	if saved, err := r.Load(ctx, copyKey); err != nil || saved != "" {
+		t.Errorf("recorded %q (%v), want nothing", saved, err)
 	}
 }
 

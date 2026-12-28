@@ -136,7 +136,7 @@ func (s *Syncer) Start(ctx context.Context) error {
 	rows := &renderer{Mappings: s.cfg.Mappings, Logger: s.logger, CopyMissed: snapshotter.Missed}
 	reader := &mysql.Reader{
 		Config: asSource, Logger: s.logger, Labels: labels,
-		Render: rows.render, Source: source,
+		Render: rows.render, Source: source, NewKey: newKey,
 		AllowDDL: func(statement string) (bool, error) {
 			return ddlack.Consume(ctx, s.cfg.ID, statement)
 		},

@@ -16,6 +16,7 @@ import (
 	"github.com/go-mysql-org/go-mysql/canal"
 	"github.com/go-mysql-org/go-mysql/mysql"
 	"github.com/go-mysql-org/go-mysql/replication"
+	"github.com/go-mysql-org/go-mysql/schema"
 	mysqldriver "github.com/go-sql-driver/mysql"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/siddontang/go-log/loggers"
@@ -53,6 +54,11 @@ type Reader struct {
 	// was passed over so the target keeps them: its table, what it does and where
 	// it is in the binlog. Only used with Render.
 	OnRetained func(what string)
+
+	// NewKey reports whether a table as it is after a statement has its rows found
+	// by something else than before. The stream then stops at the statement: what
+	// the target holds, and its unique index, go by what was there before.
+	NewKey func(before, after *schema.Table) bool
 	// Source is asked for the shape of a table. Only used with Render.
 	Source *sql.DB
 
@@ -595,6 +601,8 @@ func (r *Reader) OnDDL(header *replication.EventHeader, pos mysql.Position, e *r
 		r.Logger.Warnf("[MySQL] Not propagating a statement that could not be parsed: %v", err)
 		return nil
 	}
+
+	r.blockNewKeys(decisions, string(e.Schema), string(e.Query))
 
 	at := time.Time{}
 	if header != nil && header.Timestamp > 0 {
