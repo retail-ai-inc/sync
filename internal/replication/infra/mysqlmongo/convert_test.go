@@ -475,3 +475,20 @@ func TestWhatChangesHowADocumentIsFound(t *testing.T) {
 		t.Error("a time finer than a document holds was not minded")
 	}
 }
+
+func TestAColumnThatIsGoneIsNoticed(t *testing.T) {
+	table := func(columns ...string) *schema.Table {
+		made := &schema.Table{Schema: "shop", Name: "Lines"}
+		for _, c := range columns {
+			made.AddColumn(c, "int", "", "")
+		}
+		return made
+	}
+	before := table("Id", "Note")
+	if lostColumn(before, table("more", "note", "id")) {
+		t.Error("a column was missed that is still there")
+	}
+	if !lostColumn(before, table("Id", "Memo")) {
+		t.Error("a renamed column was not noticed")
+	}
+}

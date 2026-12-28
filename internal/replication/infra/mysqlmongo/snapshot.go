@@ -121,6 +121,14 @@ func (s *Snapshotter) Pin(ctx context.Context) (domain.Position, error) {
 		s.state.Tables = map[string]*tableProgress{}
 	}
 	if s.state.Position != "" {
+		// Changed while the task was down, so the stream has not come to it.
+		if changed, err := s.changedSince(s.state.Position, func(before, now *schema.Table) bool {
+			return newKey(before, now) || newOrder(before, now) || lostColumn(before, now)
+		}); err != nil {
+			return domain.Position{}, err
+		} else if changed != "" {
+			return domain.Position{}, startOver("a change to " + changed + " that dropped or renamed a column or changed its primary key")
+		}
 		s.Logger.Infof("%s Resuming an interrupted first copy, and the stream from where that "+
 			"copy began", logTag)
 		return domain.Position{Payload: s.state.Position}, nil
@@ -130,8 +138,13 @@ func (s *Snapshotter) Pin(ctx context.Context) (domain.Position, error) {
 	if err != nil {
 		return domain.Position{}, err
 	}
-	if err := s.sameKeys(ctx); err != nil {
+	// The stream does not show a change made between the checks and the position.
+	if changed, err := s.changedSince(pinned.Payload, func(before, now *schema.Table) bool {
+		return newKey(before, now) || newOrder(before, now)
+	}); err != nil {
 		return domain.Position{}, err
+	} else if changed != "" {
+		return domain.Position{}, fmt.Errorf("the primary key of %s was changed while the task was starting", changed)
 	}
 	s.state.Position = pinned.Payload
 	if err := s.save(ctx); err != nil {
@@ -564,20 +577,19 @@ func keyValues(table *schema.Table, after []string) ([]interface{}, error) {
 	return values, nil
 }
 
-// sameKeys fails, for the task to start over, when a table's key was changed
-// between the checks and the position the stream begins at. The stream does not
-// show that statement.
-func (s *Snapshotter) sameKeys(ctx context.Context) error {
-	for _, checked := range s.Tables {
-		now, err := schema.NewTableFromSqlDB(s.Source, checked.table.Schema, checked.table.Name)
-		if err != nil {
-			return fmt.Errorf("read the shape of %s: %w", checked.table, err)
-		}
-		if newKey(checked.table, now) {
-			return fmt.Errorf("the primary key of %s was changed while the task was starting", checked.table)
+// changedSince names a table that has changed in this way since a position, and
+// nothing when there is none.
+func (s *Snapshotter) changedSince(position string, changed func(before, now *schema.Table) bool) (string, error) {
+	then, err := mysql.TablesAt(position)
+	if err != nil {
+		return "", fmt.Errorf("read the shapes stored with the position: %w", err)
+	}
+	for _, now := range s.Tables {
+		if before, ok := then[strings.ToLower(now.table.Name)]; ok && changed(before, now.table) {
+			return now.table.String(), nil
 		}
 	}
-	return nil
+	return "", nil
 }
 
 // copyableKey reports whether a table can be read in primary key order from any

@@ -11,7 +11,9 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"time"
 
+	"github.com/go-mysql-org/go-mysql/schema"
 	"github.com/sirupsen/logrus"
 
 	"github.com/retail-ai-inc/sync/internal/platform/config"
@@ -113,6 +115,11 @@ func (s *Syncer) Start(ctx context.Context) error {
 		return err
 	}
 	defer run.end(nil)
+	if refused, err := run.Load(ctx, refusedKey); err != nil {
+		return fmt.Errorf("read what the first copy stopped at: %w", err)
+	} else if refused != "" {
+		return startOver(refused)
+	}
 	position, err := run.Load(ctx, "")
 	if err != nil {
 		return fmt.Errorf("read the stored position: %w", err)
@@ -134,11 +141,35 @@ func (s *Syncer) Start(ctx context.Context) error {
 		return err
 	}
 	rows := &renderer{Mappings: s.cfg.Mappings, Logger: s.logger, CopyMissed: snapshotter.Missed}
+	// Held while a refusal is recorded, which the connection has to outlast.
+	recording := make(chan struct{}, 1)
+	defer func() { recording <- struct{}{} }()
 	reader := &mysql.Reader{
 		Config: asSource, Logger: s.logger, Labels: labels,
-		Render: rows.render, Source: source, NewKey: newKey,
+		Render: rows.render, Source: source,
+		NewKey: func(before, after *schema.Table) bool {
+			return newKey(before, after) || (snapshotter.Copying() && newOrder(before, after))
+		},
 		AllowDDL: func(statement string) (bool, error) {
 			return ddlack.Consume(ctx, s.cfg.ID, statement)
+		},
+		StartOver: func(refused string) error {
+			if !snapshotter.Copying() {
+				return nil
+			}
+			// Ended first: the pipeline would finish the copy, which can take hours, and
+			// a copy that fails over the same change would end the run as one to try again.
+			err := startOver(refused)
+			run.end(err)
+
+			recording <- struct{}{}
+			defer func() { <-recording }()
+			saving, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			defer cancel()
+			if saveErr := run.Save(saving, refusedKey, refused); saveErr != nil {
+				s.logger.Errorf("%s Could not record what the first copy stopped at: %v", logTag, saveErr)
+			}
+			return err
 		},
 		OnRetained: func(what string) {
 			if snapshotter.Copying() {
@@ -177,6 +208,21 @@ func (s *Syncer) Start(ctx context.Context) error {
 
 	s.logger.Infof("%s Starting synchronization...", logTag)
 	return run.why(runner.Run(ctx))
+}
+
+// refusedKey is where a statement is kept that was refused during the first copy.
+const refusedKey = "refused"
+
+// startOver is what a task stops with from then on.
+//
+// The rows copied so far are of before the statement and the rest would be of
+// after it, and the stream still has to bring the changes made between. Nothing
+// an operator does to the target makes the three agree. A copy that went on by
+// another primary key even left rows out, and took itself for complete.
+func startOver(refused string) error {
+	return domain.Unrecoverable("refusing to go past %s: the first copy was not finished, and it cannot be "+
+		"continued across this change. It cannot be acknowledged either. Delete this task, correct the target "+
+		"if the change asks for it, and create the task again to copy from the start", refused)
 }
 
 // forgetFinishedCopy drops the first copy's progress once the task has a

@@ -131,3 +131,57 @@ func TestAnAutoIncrementOfLaterIsNotTakenForNow(t *testing.T) {
 		t.Error("the two were taken for one")
 	}
 }
+
+func TestWhichStatementsMoveAShape(t *testing.T) {
+	const stays, moves, gone = "stays", "moves", "gone"
+	for text, want := range map[string][]string{
+		"CREATE INDEX i ON a (n)":                             {stays},
+		"DROP INDEX i ON a":                                   {stays},
+		"TRUNCATE TABLE a":                                    {stays},
+		"CREATE TABLE a (n INT)":                              {moves},
+		"CREATE TABLE b LIKE a":                               {moves, stays},
+		"CREATE TABLE IF NOT EXISTS a (n INT)":                {stays},
+		"DROP TABLE a, b":                                     {gone, gone},
+		"RENAME TABLE a TO old, b TO a":                       {gone, moves, gone, moves},
+		"ALTER TABLE a ADD COLUMN n INT":                      {moves},
+		"ALTER TABLE a RENAME TO b":                           {gone, moves},
+		"ALTER TABLE spare EXCHANGE PARTITION p WITH TABLE a": {moves, stays},
+	} {
+		stmts, _, err := parser.New().Parse(text, "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, ref := range append(tableRefs(stmts[0]), swappedWith(stmts[0])...) {
+			switch {
+			case givesUpName(stmts[0], ref):
+				got = append(got, gone)
+			case movesShape(stmts[0], ref, false):
+				got = append(got, moves)
+			default:
+				got = append(got, stays)
+			}
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: %v, want %v", text, got, want)
+		}
+	}
+}
+
+func TestATableIsReadAsTheStatementThatMadeItSays(t *testing.T) {
+	stmts, _, err := parser.New().Parse("CREATE TABLE IF NOT EXISTS a (id BIGINT AUTO_INCREMENT, day INT, "+
+		"side ENUM('C','D') NOT NULL, PRIMARY KEY (id, day), KEY (side))", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	create := stmts[0].(*ast.CreateTableStmt)
+	if !movesShape(create, create.Table, true) {
+		t.Error("the table was gone, and the statement that made it again was passed over")
+	}
+	want := tableShape{Key: []string{"id", "day"}, Columns: []columnShape{
+		{Name: "id", Type: "bigint", Extra: "auto_increment", NotNull: true},
+		{Name: "day", Type: "int", NotNull: true}, {Name: "side", Type: "enum('C','D')", NotNull: true}}}
+	if got := created(create); !sameShape(got, want) || !reflect.DeepEqual(got.Key, want.Key) {
+		t.Errorf("shape = %+v\nwant    %+v", got, want)
+	}
+}

@@ -130,11 +130,26 @@ func newKey(before, after *schema.Table) bool {
 	return !slices.Equal(keyKinds(before), keyKinds(after))
 }
 
+// newOrder reports whether the first copy, which goes through a table by its whole
+// primary key, could not go on from where it was before a change to it.
+func newOrder(before, after *schema.Table) bool {
+	return !slices.Equal(kindsOf(before, before.PKColumns), kindsOf(after, after.PKColumns))
+}
+
+// lostColumn reports whether a table has no column any more of a name it had.
+func lostColumn(before, now *schema.Table) bool {
+	return slices.ContainsFunc(before.Columns, func(had schema.TableColumn) bool {
+		return !slices.ContainsFunc(now.Columns, func(has schema.TableColumn) bool { return strings.EqualFold(had.Name, has.Name) })
+	})
+}
+
 // keyKinds names the columns of a table's identity and what their values become.
 // A wider integer or a longer text is still the same value.
-func keyKinds(table *schema.Table) []string {
+func keyKinds(table *schema.Table) []string { return kindsOf(table, identityOf(table)) }
+
+func kindsOf(table *schema.Table, columns []int) []string {
 	var kinds []string
-	for _, i := range identityOf(table) {
+	for _, i := range columns {
 		c := table.Columns[i]
 		kind := c.Type
 		if kind == schema.TYPE_MEDIUM_INT {

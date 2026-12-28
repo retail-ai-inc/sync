@@ -16,6 +16,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/ast"
 
 	"github.com/retail-ai-inc/sync/internal/replication/domain"
+	"github.com/retail-ai-inc/sync/internal/replication/infra/checkpoint"
 )
 
 // What a table looked like at the point the stream has reached.
@@ -33,6 +34,9 @@ import (
 type tableShape struct {
 	Columns []columnShape `json:"cols"`
 	Key     []string      `json:"pk"`
+	// Gone says the stream is past a statement that dropped the table or gave its
+	// name away, and not at the one that makes it again.
+	Gone bool `json:"gone,omitempty"`
 }
 
 type columnShape struct {
@@ -363,26 +367,106 @@ func (r *Reader) followDDL(defaultSchema, query string) error {
 			if !ok || !strings.EqualFold(database, r.conv.sourceDatabase) {
 				continue
 			}
+			if givesUpName(stmt, ref) {
+				kept := at.shape
+				kept.Gone = true
+				r.shapes[key] = &tracked{shape: kept, table: at.table}
+				continue
+			}
+			if !movesShape(stmt, ref, at.shape.Gone) {
+				// The source is not asked: its answer is of now, and may be ahead of rows
+				// the stream has yet to bring.
+				continue
+			}
 			now, err := readShape(context.Background(), r.Source, at.table.Schema, at.table.Name)
 			if err != nil {
 				return err
 			}
 			next := now
-			if alter, ok := stmt.(*ast.AlterTableStmt); ok && ref == alter.Table {
-				next = altered(at.shape, alter)
-				// The source's own words when they come to the same thing. When they do not,
-				// it has been altered again since and the stream has yet to get there.
-				if sameShape(next, now) {
-					next = now
+			switch s := stmt.(type) {
+			case *ast.AlterTableStmt:
+				if ref == s.Table {
+					next = altered(at.shape, s)
+				}
+			case *ast.CreateTableStmt:
+				if len(s.Cols) > 0 && s.Select == nil {
+					next = created(s)
 				}
 			}
+			// The source's own words when they come to the same thing. When they do not,
+			// it has been altered again since and the stream has yet to get there.
+			if sameShape(next, now) {
+				next = now
+			}
 			if len(next.Columns) == 0 {
-				continue // dropped, and not made again yet
+				continue // renamed or dropped since, which the stream has yet to get to
 			}
 			r.shapes[key] = track(at.table.Schema, at.table.Name, next)
 		}
 	}
 	return r.encodeShapes()
+}
+
+// givesUpName reports whether there is no table of this name after a statement.
+func givesUpName(stmt ast.StmtNode, ref *ast.TableName) bool {
+	switch s := stmt.(type) {
+	case *ast.DropTableStmt:
+		return true
+	case *ast.RenameTableStmt:
+		return slices.ContainsFunc(s.TableToTables, func(pair *ast.TableToTable) bool { return ref == pair.OldTable })
+	case *ast.AlterTableStmt:
+		return ref == s.Table && slices.ContainsFunc(s.Specs, func(spec *ast.AlterTableSpec) bool {
+			return spec.Tp == ast.AlterTableRenameTable
+		})
+	}
+	return false
+}
+
+// movesShape reports whether a statement can change the shape kept for a table it
+// names, gone being whether there was one. An index, a TRUNCATE and a view do not,
+// nor does lending rows to another table's partition or being what one is made LIKE.
+func movesShape(stmt ast.StmtNode, ref *ast.TableName, gone bool) bool {
+	switch s := stmt.(type) {
+	case *ast.RenameTableStmt:
+		return true
+	case *ast.AlterTableStmt:
+		return ref == s.Table || !slices.ContainsFunc(s.Specs, func(spec *ast.AlterTableSpec) bool {
+			return spec.Tp == ast.AlterTableExchangePartition
+		})
+	case *ast.CreateTableStmt:
+		return ref == s.Table && (gone || !s.IfNotExists)
+	}
+	return false
+}
+
+// created is the shape a CREATE TABLE gives, which is all of its columns added to
+// none.
+func created(stmt *ast.CreateTableStmt) tableShape {
+	specs := []*ast.AlterTableSpec{{Tp: ast.AlterTableAddColumns, NewColumns: stmt.Cols}}
+	for _, constraint := range stmt.Constraints {
+		specs = append(specs, &ast.AlterTableSpec{Tp: ast.AlterTableAddConstraint, Constraint: constraint})
+	}
+	return altered(tableShape{}, &ast.AlterTableStmt{Specs: specs})
+}
+
+// TablesAt gives the tables as a position was stored with, by their names in
+// lower case.
+func TablesAt(position string) (map[string]*schema.Table, error) {
+	var stored binlogCheckpoint
+	if _, err := checkpoint.Decode(position, &stored); err != nil {
+		return nil, err
+	}
+	shapes, tables := map[string]tableShape{}, map[string]*schema.Table{}
+	if stored.Shapes == "" {
+		return tables, nil
+	}
+	if err := json.Unmarshal([]byte(stored.Shapes), &shapes); err != nil {
+		return nil, err
+	}
+	for name, shape := range shapes {
+		tables[name] = track("", name, shape).table
+	}
+	return tables, nil
 }
 
 // blockNewKeys turns the decision to pass over a statement into a refusal where
