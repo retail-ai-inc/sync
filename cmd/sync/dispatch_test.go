@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -688,6 +689,16 @@ func TestATaskChangedToAnotherKindLeavesNoSeriesBehind(t *testing.T) {
 				s.apply(ctx, cfgWith(disabled, other))
 			}
 			s.apply(ctx, cfgWith(after, other))
+
+			// A task says that it is up on a goroutine of its own.
+			isUp := func() bool {
+				return slices.ContainsFunc(metrics.Default.Snapshot(metrics.TaskUp), func(sample metrics.Sample) bool {
+					return sample.Labels["task"] == strconv.Itoa(id+1)
+				})
+			}
+			for deadline := time.Now().Add(5 * time.Second); !isUp() && time.Now().Before(deadline); {
+				time.Sleep(time.Millisecond)
+			}
 
 			for _, name := range []string{metrics.TaskUp, metrics.TaskBlocked, metrics.RestartsTotal, metrics.SourceRows} {
 				kept := false
