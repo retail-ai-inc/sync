@@ -240,6 +240,10 @@ func TestATaskBetweenTwoEnginesGetsAConnectionForEach(t *testing.T) {
 	if !strings.HasPrefix(got[0].TargetConnection, "mongodb://u:p@osaka:27017/archive") {
 		t.Errorf("TargetConnection = %q, want a MongoDB one", got[0].TargetConnection)
 	}
+	if !strings.Contains(got[0].SourceConnection, "tls=true") || !strings.Contains(got[0].TargetConnection, "tls=true") {
+		t.Errorf("connections = %q and %q, want both with a checked certificate",
+			got[0].SourceConnection, got[0].TargetConnection)
+	}
 }
 
 func TestLoadSyncTasksOrdersByID(t *testing.T) {

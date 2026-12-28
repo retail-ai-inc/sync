@@ -1,6 +1,9 @@
 package dsn
 
-import "strings"
+import (
+	"maps"
+	"strings"
+)
 
 // MySQLToMongoDB is the task type whose two sides are different engines: a
 // MySQL source replicated into MongoDB collections.
@@ -27,6 +30,33 @@ func TargetType(taskType string) string {
 		return "mongodb"
 	}
 	return taskType
+}
+
+// BuildSourceDSN renders the connection a task reads from.
+func BuildSourceDSN(taskType string, c map[string]string) string {
+	return buildFor(taskType, SourceType(taskType), c)
+}
+
+// BuildTargetDSN renders the connection a task writes to.
+func BuildTargetDSN(taskType string, c map[string]string) string {
+	return buildFor(taskType, TargetType(taskType), c)
+}
+
+// buildFor gives a MySQL to MongoDB task TLS with a checked certificate unless
+// it asks for less in a word its engine knows. The other types keep the defaults
+// they have always had, which running tasks rely on: a server without a trusted
+// certificate would be refused.
+func buildFor(taskType, engine string, c map[string]string) string {
+	if c != nil && isMySQLToMongoDB(taskType) {
+		switch setting := tlsSetting(c); {
+		case setting == "false", setting == "skip-verify":
+		case setting == "preferred" && engine == "mysql":
+		default:
+			c = maps.Clone(c)
+			c[KeyTLS] = "true"
+		}
+	}
+	return buildDSNByType(engine, c)
 }
 
 func isMySQLToMongoDB(taskType string) bool {
