@@ -6,6 +6,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -16,6 +18,7 @@ import (
 
 	"github.com/retail-ai-inc/sync/internal/replication/domain"
 	"github.com/retail-ai-inc/sync/internal/replication/infra/checkpoint"
+	"github.com/retail-ai-inc/sync/internal/replication/infra/ddlack"
 	"github.com/retail-ai-inc/sync/internal/replication/infra/mongodb"
 	"github.com/retail-ai-inc/sync/test/harness"
 )
@@ -520,6 +523,85 @@ func TestATableItsForeignKeyChangesIsRefused(t *testing.T) {
 	if err := p.refusal(t); !strings.Contains(err.Error(), "ON DELETE SET NULL") {
 		t.Errorf("err = %v, want the foreign key named", err)
 	}
+}
+
+func TestTwoRowsWithinAMillisecondAreRefusedAsAKey(t *testing.T) {
+	p := newPair(t, "CREATE TABLE %s (ReadAt datetime(6) PRIMARY KEY, Reading int)", nil)
+	p.exec(t, "INSERT INTO "+p.table+" VALUES ('2026-01-02 03:04:05.000001', 1), ('2026-01-02 03:04:05.000002', 2)")
+	if err := p.refusal(t); !strings.Contains(err.Error(), "ReadAt") {
+		t.Errorf("err = %v, want the column named", err)
+	}
+	if n, err := p.collection.CountDocuments(context.Background(), bson.M{}); err != nil || n != 0 {
+		t.Errorf("%d documents (%v), want nothing written", n, err)
+	}
+}
+
+// The same foreign key, added once the task is running.
+func TestAForeignKeyAddedWhileTheTaskRunsStopsItBeforeThePosition(t *testing.T) {
+	t.Setenv("SYNC_DB_PATH", filepath.Join(t.TempDir(), "sync.db"))
+	db := openSource(t)
+	parent := harness.UniqueName("parent")
+	if _, err := db.Exec("CREATE TABLE " + parent + " (Id bigint PRIMARY KEY)"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = openSource(t).Exec("DROP TABLE IF EXISTS " + parent) })
+	p := newPair(t, "CREATE TABLE %s (Id bigint AUTO_INCREMENT PRIMARY KEY, ParentId bigint)", nil)
+	p.exec(t, "INSERT INTO "+parent+" VALUES (1), (2)")
+	p.exec(t, "INSERT INTO "+p.table+" VALUES (1, 1)")
+	documents := func(filter bson.M, want int64) {
+		t.Helper()
+		harness.Eventually(t, converges, func() error {
+			if n, err := p.collection.CountDocuments(context.Background(), filter); err != nil || n != want {
+				return fmt.Errorf("%d documents (%v), want %d", n, err, want)
+			}
+			return nil
+		})
+	}
+	run := func() (ended chan error, stop func()) {
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		ended = make(chan error, 1)
+		logger := logrus.New()
+		logger.SetOutput(io.Discard)
+		go func() { ended <- NewSyncer(p.cfg, logger).Start(ctx) }()
+		return ended, cancel
+	}
+
+	ended, _ := run()
+	documents(bson.M{}, 1)
+	p.exec(t, "INSERT INTO "+p.table+" VALUES (2, 1)")
+	documents(bson.M{}, 2)
+	add := "ALTER TABLE " + p.table + " ADD CONSTRAINT " + p.table + "_fk FOREIGN KEY (ParentId) REFERENCES " +
+		parent + " (Id) ON DELETE SET NULL"
+	p.exec(t, add)
+	p.exec(t, "INSERT INTO "+p.table+" VALUES (3, 2)")
+	select {
+	case err := <-ended:
+		if !domain.IsUnrecoverable(err) || !strings.Contains(err.Error(), "ON DELETE SET NULL") {
+			t.Fatalf("err = %v, want the task stopped for the foreign key", err)
+		}
+	case <-time.After(converges):
+		t.Fatal("the task went on past the foreign key")
+	}
+
+	// It is still there, so no restart gets past the check at the start.
+	if err := p.refusal(t); !strings.Contains(err.Error(), "ON DELETE SET NULL") {
+		t.Errorf("err = %v, want the foreign key named", err)
+	}
+	// Gone from the source, it is still ahead in the binlog.
+	p.exec(t, "ALTER TABLE "+p.table+" DROP FOREIGN KEY "+p.table+"_fk")
+	if err := p.refusal(t); !strings.Contains(err.Error(), "refusing to replicate") {
+		t.Errorf("err = %v, want the position still before the statement", err)
+	}
+	documents(bson.M{}, 2)
+
+	if _, err := ddlack.Add(context.Background(), p.cfg.ID, add, "an operator"); err != nil {
+		t.Fatal(err)
+	}
+	ended, stop := run()
+	documents(bson.M{"Id": int64(3), "ParentId": int64(2)}, 1)
+	stop()
+	<-ended
 }
 
 // What a source restored from a backup looks like from here.

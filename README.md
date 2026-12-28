@@ -74,7 +74,7 @@ Create standalone databases outside of your production database servers with the
   - A target MySQL or MariaDB instance with write permissions.
 - For MySQL to MongoDB:
   - A MySQL source as above, with `binlog_row_image=FULL` and `gtid_mode=ON`.
-  - A MongoDB target that is a replica set or a sharded cluster. Each collection must already exist, with a unique index on the source table's auto-increment column (or on its whole primary key when it has none).
+  - A MongoDB target that is a replica set or a sharded cluster. Each collection must already exist, with a unique index on the source table's auto-increment column (or on its whole primary key when it has none). The index must not be partial.
 - For PostgreSQL sources:
   - A PostgreSQL instance with logical replication enabled and a replication slot created.
   - A target PostgreSQL instance with write permissions.
@@ -148,9 +148,10 @@ Upon restart, the tool resumes from the stored state (resume token for MongoDB, 
 
 - MongoDB: MongoDB Change Streams require a replica set or sharded cluster. See [Convert Standalone to Replica Set](https://www.mongodb.com/docs/manual/tutorial/convert-standalone-to-replica-set/).
 - MySQL/MariaDB: MySQL/MariaDB binlog-based incremental sync requires ROW binlog format and `binlog_row_image=FULL`. With `MINIMAL` the binlog carries only the changed columns, which cannot be told apart from real NULLs, so a task refuses to start rather than write NULL over columns nobody touched.
-- MySQL/MariaDB connections use `tls=preferred` unless the task says otherwise: the queries and the binlog stream are both encrypted when the source offers TLS, without checking its certificate, and in plaintext when it does not (the log says so). Set `tls=true` to require TLS and check the certificate.
+- MySQL/MariaDB connections use `tls=preferred` unless the task says otherwise (a `mysql-mongodb` task has a stricter default, see below): the queries and the binlog stream are both encrypted when the source offers TLS, without checking its certificate, and in plaintext when it does not (the log says so). Set `tls=true` to require TLS and check the certificate.
 - MySQL to MongoDB (task type `mysql-mongodb`): Each row becomes one document with the table's column names. The task must list its tables.
-  - `DECIMAL` is stored as `Decimal128`, integers as `long`, and dates and times as UTC dates. A date holds milliseconds, so a `DATETIME` or `TIMESTAMP` finer than that also gets a `<column>Raw` field with the full text. A value with no exact equivalent stops the task.
+  - Both connections use TLS and check the certificate unless the task says otherwise. For a server without a certificate this computer trusts, set `"tls"` in `sourceConn` or `targetConn`: `"skip-verify"` encrypts without checking it, `"false"` does not encrypt.
+  - `DECIMAL` is stored as `Decimal128`, integers as `long`, and dates and times as UTC dates. A date holds milliseconds, so a `DATETIME` or `TIMESTAMP` finer than that also gets a `<column>Raw` field with the full text. A value with no exact equivalent stops the task. A table without an auto-increment column whose primary key holds such a finer `DATETIME` or `TIMESTAMP` is refused.
   - The source account reads the database and its binlog, and writes one small table there, which keeps two tasks from replicating against each other. The target account needs `readWrite` on its database:
     ```sql
     GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO 'sync'@'%';
@@ -161,7 +162,7 @@ Upon restart, the tool resumes from the stored state (resume token for MongoDB, 
   - Do not empty or drop partitions until the first copy has finished: rows cleared before the copy reaches them are in neither the copy nor the binlog. Rows removed with `DELETE` meanwhile are kept, and reorganizing partitions is safe.
   - A column added with a default reaches a document with the next change to its row. To give it to the older ones: `db.orders.updateMany({memo: {$exists: false}}, {$set: {memo: "none"}})`.
   - A source transaction of more than 2,000 rows is written as several on the target, so a reader there can see part of it for a while.
-  - These stop the task, because the binlog does not hold enough to follow them: a session that logs statements or partial rows (`binlog_format`, `binlog_row_image`), rows changed in an XA transaction, a foreign key that changes the table's own rows (`CASCADE`, `SET NULL`), and a source restored to an earlier time.
+  - These stop the task, because the binlog does not hold enough to follow them: a session that logs statements or partial rows (`binlog_format`, `binlog_row_image`), rows changed in an XA transaction, a foreign key that changes the table's own rows (`CASCADE`, `SET NULL`; also one added while the task runs), and a source restored to an earlier time.
   - These are not noticed: documents edited on the target by hand, and one auto-increment value given by hand to rows in two partitions, which share a document.
   - Deletes are replicated unless the table sets `ignoreDeleteOps`. Set it for an archive.
   - A field security rule has to name a column and a type, and none may cover a column of the primary key, or the task does not start. The first copy keeps the primary key of the last row it copied in MongoDB, readable, to go on from after a stop.

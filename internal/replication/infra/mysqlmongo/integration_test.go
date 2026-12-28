@@ -804,6 +804,20 @@ func TestATargetThatIsNotReadyIsRefused(t *testing.T) {
 			t.Errorf("err = %v", err)
 		}
 	})
+	t.Run("a unique index over some documents", func(t *testing.T) {
+		p := newPair(t, ledger, nil)
+		if err := p.collection.Indexes().DropOne(context.Background(), "Id_1"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := p.collection.Indexes().CreateOne(context.Background(), mongo.IndexModel{
+			Keys: bson.D{{Key: "Id", Value: 1}}, Options: options.Index().SetUnique(true).
+				SetPartialFilterExpression(bson.M{"Id": bson.M{"$gt": 100}})}); err != nil {
+			t.Fatal(err)
+		}
+		if err := p.refusal(t); !strings.Contains(err.Error(), "partialFilterExpression") {
+			t.Errorf("err = %v", err)
+		}
+	})
 }
 
 func TestAnAddedColumnArrivesWithTheNextChange(t *testing.T) {

@@ -94,6 +94,13 @@ func shapeOf(table *schema.Table, policy security.TableSecurity) (*shape, error)
 		return nil, domain.Unrecoverable("%s has no primary key, so its rows cannot be matched "+
 			"to documents", s.name)
 	}
+	for _, i := range s.identity {
+		if c := s.columns[i]; c.keepsRaw() {
+			return nil, domain.Unrecoverable("%s.%s is a %s and part of what a row's document is "+
+				"found by. A MongoDB date holds milliseconds, so two rows within one would share "+
+				"a document", s.name, c.Name, c.RawType)
+		}
+	}
 	if err := s.secure(table.PKColumns); err != nil {
 		return nil, err
 	}

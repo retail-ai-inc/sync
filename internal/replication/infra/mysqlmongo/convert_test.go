@@ -358,3 +358,39 @@ func TestAMaskedAmountIsStillADecimal(t *testing.T) {
 		t.Errorf("Amount = %#v, want a decimal zero", doc[2].Value)
 	}
 }
+
+// Two rows a few microseconds apart have the same MongoDB date, so either would
+// be written over the other and a delete of one would remove both.
+func TestAKeyFinerThanAMongoDBDateIsRefused(t *testing.T) {
+	keyed := func(kind string) *schema.Table {
+		table := &schema.Table{Schema: "shop", Name: "Readings"}
+		table.AddColumn("Sensor", "bigint", "", "")
+		table.AddColumn("ReadAt", kind, "", "")
+		table.PKColumns = []int{0, 1}
+		return table
+	}
+	for _, kind := range []string{"datetime(6)", "timestamp(6)", "datetime(4)"} {
+		_, err := shapeOf(keyed(kind), security.TableSecurity{})
+		if !errors.Is(err, domain.ErrUnrecoverable) || !strings.Contains(err.Error(), "shop.Readings.ReadAt") {
+			t.Errorf("%s: err = %v, want the column refused by name", kind, err)
+		}
+	}
+
+	s := shapeFor(t, keyed("datetime(3)"), security.TableSecurity{})
+	_, first, err := s.address([]interface{}{int64(1), "2026-01-02 03:04:05.001"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, second, err := s.address([]interface{}{int64(1), "2026-01-02 03:04:05.002"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first == second {
+		t.Errorf("two rows a millisecond apart are both found by %q", first)
+	}
+
+	// Found by the auto-increment column alone, so the time is no part of it.
+	keyedByID := keyed("datetime(6)")
+	keyedByID.Columns[0].IsAuto = true
+	shapeFor(t, keyedByID, security.TableSecurity{})
+}

@@ -5,6 +5,8 @@ import (
 	"reflect"
 	"testing"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
+
 	"github.com/retail-ai-inc/sync/internal/platform/config"
 	"github.com/retail-ai-inc/sync/internal/replication/domain"
 )
@@ -148,6 +150,28 @@ func TestATransactionOfTheCopyIsBoundedByRowsAndBySize(t *testing.T) {
 		}
 		if got := fitting(events); got != tt.want {
 			t.Errorf("%s: %d in one transaction, want %d", tt.name, got, tt.want)
+		}
+	}
+}
+
+func TestOnlyAnIndexOverEveryDocumentKeepsARowToOne(t *testing.T) {
+	id := bson.D{{Key: "Id", Value: int32(1)}}
+	filter, err := bson.Marshal(bson.M{"Id": bson.M{"$gt": 100}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		name  string
+		index index
+		want  bool
+	}{
+		{"unique", index{Name: "Id_1", Key: id, Unique: true}, true},
+		{"not unique", index{Name: "Id_1", Key: id}, false},
+		{"unique for some documents", index{Name: "Id_1", Key: id, Unique: true, Filter: filter}, false},
+		{"unique with another field", index{Name: "x", Key: append(id, bson.E{Key: "Day", Value: 1}), Unique: true}, false},
+	} {
+		if got := hasUniqueIndex([]index{tt.index}, []string{"Id"}); got != tt.want {
+			t.Errorf("%s: accepted = %v, want %v", tt.name, got, tt.want)
 		}
 	}
 }

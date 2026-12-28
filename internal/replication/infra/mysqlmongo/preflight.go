@@ -13,6 +13,7 @@ import (
 
 	"github.com/retail-ai-inc/sync/internal/platform/config"
 	"github.com/retail-ai-inc/sync/internal/replication/domain"
+	"github.com/retail-ai-inc/sync/internal/replication/infra/mysql"
 )
 
 // What a task has to say, and what both sides have to hold, before a row is
@@ -139,13 +140,12 @@ WHERE constraint_schema = ? AND table_name = ?`, table.Schema, table.Name)
 		return fmt.Errorf("list the foreign keys of %s: %w", table, err)
 	}
 	defer rows.Close()
-	changes := func(rule string) bool { return rule == "CASCADE" || rule == "SET NULL" || rule == "SET DEFAULT" }
 	for rows.Next() {
 		var name, onUpdate, onDelete string
 		if err := rows.Scan(&name, &onUpdate, &onDelete); err != nil {
 			return fmt.Errorf("list the foreign keys of %s: %w", table, err)
 		}
-		if changes(onUpdate) || (changes(onDelete) && (onDelete != "CASCADE" || !keepsDeleted)) {
+		if mysql.ChangesRows(onUpdate, onDelete, keepsDeleted) {
 			return domain.Unrecoverable("the foreign key %s of %s changes its rows when the parent "+
 				"changes (ON UPDATE %s, ON DELETE %s). MySQL does not write those changes to the "+
 				"binlog, so they would never reach the documents. Make it RESTRICT and change the "+
@@ -173,13 +173,14 @@ func checkCollections(ctx context.Context, target *mongo.Database, tables []sour
 				"first: created by the first write, it would have neither its validator nor its "+
 				"indexes", target.Name(), table.target)
 		}
-		specs, err := target.Collection(table.target).Indexes().ListSpecifications(ctx)
+		indexes, err := indexesOf(ctx, target.Collection(table.target))
 		if err != nil {
 			return fmt.Errorf("list the indexes of %s: %w", table.target, err)
 		}
-		if !hasUniqueIndex(specs, table.shape.identityNames()) {
-			return domain.Unrecoverable("the collection %s.%s has no unique index on (%s), which "+
-				"is what a row of %s is matched to its document by. Create it first",
+		if !hasUniqueIndex(indexes, table.shape.identityNames()) {
+			return domain.Unrecoverable("the collection %s.%s has no unique index on (%s) that covers "+
+				"every document, which is what a row of %s is matched to its document by. Create "+
+				"it first, without a partialFilterExpression",
 				target.Name(), table.target, strings.Join(table.shape.identityNames(), ", "),
 				table.shape.name)
 		}
@@ -187,21 +188,36 @@ func checkCollections(ctx context.Context, target *mongo.Database, tables []sour
 	return nil
 }
 
+// index is what listIndexes says of one. The driver's own IndexSpecification
+// leaves the filter out.
+type index struct {
+	Name   string   `bson:"name"`
+	Key    bson.D   `bson:"key"`
+	Unique bool     `bson:"unique"`
+	Filter bson.Raw `bson:"partialFilterExpression"`
+}
+
+func indexesOf(ctx context.Context, collection *mongo.Collection) ([]index, error) {
+	found, err := collection.Indexes().List(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var indexes []index
+	return indexes, found.All(ctx, &indexes)
+}
+
 // hasUniqueIndex reports whether an index is unique over exactly these fields,
-// in any order.
-func hasUniqueIndex(specs []mongo.IndexSpecification, fields []string) bool {
-	for _, spec := range specs {
-		implicit := spec.Name == "_id_"
-		if !implicit && (spec.Unique == nil || !*spec.Unique) {
-			continue
-		}
-		elements, err := spec.KeysDocument.Elements()
-		if err != nil || len(elements) != len(fields) {
+// in any order, for every document. A partial one lets a batch that is copied
+// again after a stop add the rows outside its filter a second time.
+func hasUniqueIndex(indexes []index, fields []string) bool {
+	for _, index := range indexes {
+		implicit := index.Name == "_id_"
+		if (!implicit && !index.Unique) || index.Filter != nil || len(index.Key) != len(fields) {
 			continue
 		}
 		covered := true
-		for _, element := range elements {
-			covered = covered && slices.Contains(fields, element.Key())
+		for _, element := range index.Key {
+			covered = covered && slices.Contains(fields, element.Key)
 		}
 		if covered {
 			return true

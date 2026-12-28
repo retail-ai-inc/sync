@@ -139,11 +139,11 @@ func (s *Syncer) Start(ctx context.Context) error {
 		AllowDDL: func(statement string) (bool, error) {
 			return ddlack.Consume(ctx, s.cfg.ID, statement)
 		},
-		OnRetained: func(statement string) {
+		OnRetained: func(what string) {
 			if snapshotter.Copying() {
-				s.logger.Errorf("%s The source ran %q while the first copy was still running. "+
+				s.logger.Errorf("%s The source ran %s while the first copy was still running. "+
 					"Rows of that partition the copy had not reached are gone from the source "+
-					"and are not in MongoDB", logTag, statement)
+					"and are not in MongoDB", logTag, what)
 			}
 		},
 	}

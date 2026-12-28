@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -16,6 +17,7 @@ import (
 	"github.com/go-mysql-org/go-mysql/replication"
 	mysqldriver "github.com/go-sql-driver/mysql"
 	"github.com/pingcap/tidb/pkg/parser"
+	"github.com/siddontang/go-log/loggers"
 	"github.com/sirupsen/logrus"
 
 	"github.com/retail-ai-inc/sync/internal/platform/config"
@@ -47,8 +49,9 @@ type Reader struct {
 	// the target, which has no schema to change.
 	Render RowRenderer
 	// OnRetained is told of every statement that removed rows from the source and
-	// was passed over so the target keeps them. Only used with Render.
-	OnRetained func(statement string)
+	// was passed over so the target keeps them: its table, what it does and where
+	// it is in the binlog. Only used with Render.
+	OnRetained func(what string)
 	// Source is asked for the shape of a table. Only used with Render.
 	Source *sql.DB
 
@@ -311,7 +314,23 @@ func (r *Reader) canalConfig(ctx context.Context) (*canal.Config, error) {
 	// every streamed row ended up nine hours out.
 	cfg.TimestampStringLocation = time.UTC
 
+	if r.Render != nil {
+		cfg.Logger = withoutStatements{cfg.Logger}
+	}
 	return cfg, nil
+}
+
+// withoutStatements is canal's own log for a task with Render. canal passes over
+// a statement it cannot parse, a CREATE TRIGGER for one, and writes all of it out
+// before this reader is told of anything; see named.
+type withoutStatements struct{ loggers.Advanced }
+
+func (l withoutStatements) Errorf(format string, args ...interface{}) {
+	if strings.HasPrefix(format, "parse query(") {
+		l.Error("a statement that could not be parsed is passed over")
+		return
+	}
+	l.Advanced.Errorf(format, args...)
 }
 
 // includeTables lists the tables the stream carries, across every mapped
@@ -562,6 +581,10 @@ func (r *Reader) OnDDL(header *replication.EventHeader, pos mysql.Position, e *r
 	if err != nil {
 		// BEGIN and COMMIT markers arrive as query events and do not parse; anything
 		// else that fails to parse means the schemas drift, so it is said loudly.
+		if r.Render != nil {
+			// The error quotes the statement; see named.
+			err = fmt.Errorf("%d bytes at %s", len(e.Query), pos)
+		}
 		r.Logger.Warnf("[MySQL] Not propagating a statement that could not be parsed: %v", err)
 		return nil
 	}
@@ -587,31 +610,33 @@ func (r *Reader) OnDDL(header *replication.EventHeader, pos mysql.Position, e *r
 			// nothing stopped. Counting it as one buried the number that means
 			// replication has halted under one that means nothing happened.
 			metrics.CountDDLSkipped(r.Labels, decision.kind)
-			r.Logger.Debugf("[MySQL][DDL] Skipping %q: %s", e.Query, decision.reason)
+			r.Logger.Debugf("[MySQL][DDL] Skipping %s: %s", r.named(e, decision, pos), decision.reason)
 		case ddlPass:
 			metrics.CountDDLSkipped(r.Labels, decision.kind)
-			r.Logger.Warnf("[MySQL][DDL] Passing over %q: it %s", e.Query, decision.reason)
+			r.Logger.Warnf("[MySQL][DDL] Passing over %s: it %s", r.named(e, decision, pos), decision.reason)
 			if decision.kind == kindRowsRetained && r.OnRetained != nil {
-				r.OnRetained(string(e.Query))
+				r.OnRetained(r.named(e, decision, pos))
 			}
 		case ddlBlock:
 			if !asked {
 				asked = true
-				allowed = r.acknowledged(string(e.Query))
+				allowed = r.acknowledged(string(e.Query), r.named(e, decision, pos))
 			}
 			if allowed {
 				// Passed over, never applied: the operator said they had dealt with
 				// the target, and applying a destructive statement on their say-so
 				// is the thing this whole path exists to avoid.
 				metrics.CountDDLAcknowledged(r.Labels)
-				r.Logger.Warnf("[MySQL][DDL] Passing over %q: it %s, and an operator "+
+				r.Logger.Warnf("[MySQL][DDL] Passing over %s: it %s, and an operator "+
 					"acknowledged it. The target is not being changed by this task",
-					e.Query, decision.reason)
+					r.named(e, decision, pos), decision.reason)
 				continue
 			}
 			// A refusal nobody can see is a decision nobody can audit. Debezium has no
 			// equivalent because it propagates whatever it is told to.
 			metrics.CountSchemaRefused(r.Labels, "blocked")
+			// The one place that shows the statement of a task with Render as well: the
+			// operator has to send back its exact text.
 			return domain.Unrecoverable(
 				"refusing to replicate %q: it %s. Replication has stopped so the change "+
 					"can be made on the target deliberately. Make it there, then POST the "+
@@ -636,20 +661,31 @@ func (r *Reader) OnDDL(header *replication.EventHeader, pos mysql.Position, e *r
 	return r.handOver(pos, set, header)
 }
 
+// named says which statement a line in the log is about. With Render it is the
+// table, what is done to it and the place in the binlog, and not the text: a
+// default or a comment in it can hold what field security keeps out of the
+// documents.
+func (r *Reader) named(e *replication.QueryEvent, decision ddlDecision, pos mysql.Position) string {
+	if r.Render == nil {
+		return strconv.Quote(string(e.Query))
+	}
+	return fmt.Sprintf("%s at %s", decision.what, pos)
+}
+
 // acknowledged reports whether an operator has already dealt with a statement
 // this task refuses to carry.
 //
 // An error reading the decision is not one: it says no. The alternative is
 // treating a control database that cannot be read as blanket permission to
 // skip destructive schema changes.
-func (r *Reader) acknowledged(statement string) bool {
+func (r *Reader) acknowledged(statement, named string) bool {
 	if r.AllowDDL == nil {
 		return false
 	}
 	allowed, err := r.AllowDDL(statement)
 	if err != nil {
-		r.Logger.Errorf("[MySQL][DDL] Could not read whether %q was acknowledged, so it "+
-			"is not: %v", statement, err)
+		r.Logger.Errorf("[MySQL][DDL] Could not read whether %s was acknowledged, so it "+
+			"is not: %v", named, err)
 		return false
 	}
 	return allowed

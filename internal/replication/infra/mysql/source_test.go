@@ -1,10 +1,12 @@
 package mysql
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"database/sql/driver"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -12,6 +14,8 @@ import (
 	"github.com/go-mysql-org/go-mysql/canal"
 	"github.com/go-mysql-org/go-mysql/mysql"
 	"github.com/go-mysql-org/go-mysql/replication"
+	"github.com/siddontang/go-log/loggers"
+	"github.com/sirupsen/logrus"
 
 	"github.com/retail-ai-inc/sync/internal/platform/config"
 	"github.com/retail-ai-inc/sync/internal/replication/domain"
@@ -98,7 +102,7 @@ func TestASQLTargetStillStopsForATruncatedPartition(t *testing.T) {
 func TestAPassedOverStatementIsReportedAndSendsNothing(t *testing.T) {
 	r := documentReader(oneChange(""))
 	var told []string
-	r.OnRetained = func(statement string) { told = append(told, statement) }
+	r.OnRetained = func(what string) { told = append(told, what) }
 
 	for _, statement := range []string{
 		"ALTER TABLE orders TRUNCATE PARTITION p01_01",
@@ -320,5 +324,120 @@ func TestADeletedRowWithAColumnLeftOutSaysItIsNotWhole(t *testing.T) {
 	event.Rows[0][2] = notLogged{}
 	if err := r.OnRow(event); err != nil {
 		t.Fatalf("OnRow: %v", err)
+	}
+}
+
+func TestAForeignKeyThatChangesItsRowsStopsADocumentTask(t *testing.T) {
+	const add = "ALTER TABLE orders ADD CONSTRAINT fk FOREIGN KEY (customer) REFERENCES customers (id) "
+	for _, tt := range []struct {
+		query       string
+		stops       bool
+		whenKeeping bool // with ignoreDeleteOps
+	}{
+		{add + "ON DELETE CASCADE", true, false},
+		{add + "ON DELETE SET NULL", true, true},
+		{add + "ON UPDATE CASCADE", true, true},
+		{add + "ON UPDATE SET NULL ON DELETE CASCADE", true, true},
+		{add + "ON DELETE RESTRICT ON UPDATE NO ACTION", false, false},
+		{add, false, false},
+		{"ALTER TABLE orders ADD COLUMN memo INT, ADD FOREIGN KEY (memo) REFERENCES memos (id) ON UPDATE CASCADE", true, true},
+		{"ALTER TABLE orders ADD COLUMN memo INT REFERENCES memos (id) ON DELETE SET NULL", true, true},
+		{"CREATE TABLE orders (id INT PRIMARY KEY, c INT, FOREIGN KEY (c) REFERENCES customers (id) ON DELETE CASCADE)", true, false},
+		{"ALTER TABLE elsewhere ADD FOREIGN KEY (c) REFERENCES orders (id) ON DELETE CASCADE", false, false},
+	} {
+		for keeps, stops := range map[bool]bool{false: tt.stops, true: tt.whenKeeping} {
+			mappings := mapTable("orders", "orders")
+			mappings[0].Tables[0].AdvancedSettings.IgnoreDeleteOps = keeps
+			h := newHandler(t, nil, mappings)
+			h.rowsOnly = true
+			if got := plan(t, h, tt.query); (got.action == ddlBlock) != stops {
+				t.Errorf("%s, ignoreDeleteOps %v: decision = %+v, want stopped = %v", tt.query, keeps, got, stops)
+			}
+		}
+	}
+}
+
+// The position must stay before the statement: after it, a restart would go on
+// as if the constraint had never been seen.
+func TestThePositionDoesNotPassAForeignKeyThatChangesItsRows(t *testing.T) {
+	r := documentReader(oneChange(""))
+	err := r.OnDDL(nil, mysql.Position{Name: "b.1", Pos: 400},
+		query("ALTER TABLE orders ADD FOREIGN KEY (customer) REFERENCES customers (id) ON DELETE SET NULL"))
+	if !errors.Is(err, domain.ErrUnrecoverable) || !strings.Contains(err.Error(), "ON DELETE SET NULL") {
+		t.Errorf("err = %v, want the task stopped with the rule named", err)
+	}
+	if len(r.out) != 0 {
+		t.Errorf("handed over %+v, want no position", <-r.out)
+	}
+}
+
+func TestTheTextOfAPassedOverStatementStaysOutOfTheLog(t *testing.T) {
+	var log bytes.Buffer
+	var told []string
+	r := documentReader(oneChange(""))
+	logger := logrus.New()
+	logger.SetOutput(&log)
+	logger.SetLevel(logrus.DebugLevel)
+	r.Logger = logger
+	r.OnRetained = func(what string) { told = append(told, what) }
+	r.AllowDDL = func(string) (bool, error) { return true, nil }
+
+	for _, statement := range []string{
+		"ALTER TABLE orders ADD COLUMN phone VARCHAR(20) DEFAULT 'a-secret' COMMENT 'a-secret'",
+		"ALTER TABLE orders TRUNCATE PARTITION p01_01 /* a-secret */",
+		"ALTER TABLE orders DROP COLUMN phone /* a-secret */",
+		"ALTER TABLE elsewhere ADD COLUMN phone VARCHAR(20) DEFAULT 'a-secret'",
+		"CREATE USER 'x'@'%' IDENTIFIED BY 'a-secret'",
+		"ALTER TABLE orders NOT A STATEMENT 'a-secret'",
+	} {
+		if err := r.OnDDL(nil, mysql.Position{Name: "b.7", Pos: 400}, query(statement)); err != nil {
+			t.Fatalf("OnDDL(%q): %v", statement, err)
+		}
+		for len(r.out) > 0 {
+			<-r.out
+		}
+	}
+	if strings.Contains(log.String()+strings.Join(told, ""), "a-secret") {
+		t.Errorf("a value from a statement was shown:\n%s%v", log.String(), told)
+	}
+	for _, want := range []string{"ALTER TABLE shop.orders (ADD COLUMN) at (b.7, 400)",
+		"ALTER TABLE shop.orders (DROP COLUMN) at (b.7, 400)", "bytes at (b.7, 400)"} {
+		if !strings.Contains(log.String(), want) {
+			t.Errorf("the log lacks %q:\n%s", want, log.String())
+		}
+	}
+	if len(told) != 1 || told[0] != "ALTER TABLE shop.orders (TRUNCATE PARTITION) at (b.7, 400)" {
+		t.Errorf("told of %q, want the table, what was done and where", told)
+	}
+}
+
+type errorLines struct {
+	loggers.Advanced
+	lines []string
+}
+
+func (l *errorLines) Error(args ...interface{}) { l.lines = append(l.lines, fmt.Sprint(args...)) }
+func (l *errorLines) Errorf(format string, args ...interface{}) {
+	l.lines = append(l.lines, fmt.Sprintf(format, args...))
+}
+
+// canal says so itself, in its own log, and never hands the statement over.
+func TestAStatementCanalCannotParseStaysOutOfItsLog(t *testing.T) {
+	r := documentReader(oneChange(""))
+	r.Config.SourceConnection = "u:p@tcp(h:3306)/shop"
+	cfg, err := r.canalConfig(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	logger, ok := cfg.Logger.(withoutStatements)
+	if !ok {
+		t.Fatalf("canal logs to a %T, which shows statements", cfg.Logger)
+	}
+	out := &errorLines{}
+	logger.Advanced = out
+	logger.Errorf("parse query(%s) err %v, will skip this event", "CREATE TRIGGER x 'a-secret'", errors.New("near 'a-secret'"))
+	logger.Errorf("connection lost: %v", "why")
+	if len(out.lines) != 2 || strings.Contains(out.lines[0], "a-secret") || out.lines[1] != "connection lost: why" {
+		t.Errorf("logged %q, want the statement left out and the other line as it was", out.lines)
 	}
 }
