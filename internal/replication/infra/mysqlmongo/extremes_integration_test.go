@@ -950,28 +950,59 @@ func TestAChangeDuringTheFirstCopyMakesItStartOver(t *testing.T) {
 }
 
 // The stream begins after it and does not show it.
-func TestAKeyChangedWhileTheTaskStartsMakesItStartOver(t *testing.T) {
-	p, _ := ofTwo(t)
-	tables, err := describeTables(context.Background(), p.source, sourceDB, p.cfg.Mappings)
-	if err != nil {
-		t.Fatal(err)
-	}
-	p.exec(t, "ALTER TABLE "+p.table+" MODIFY Id bigint AUTO_INCREMENT")
+func TestATableChangedWhileTheTaskStartsMakesItStartOver(t *testing.T) {
+	const again = "was changed while the task was starting"
+	for name, tt := range map[string]struct {
+		change, want string
+		forGood      bool
+	}{
+		"nothing":            {},
+		"an index":           {change: "ADD KEY (N)"},
+		"the key":            {change: "MODIFY Id bigint AUTO_INCREMENT", want: again},
+		"the key's order":    {change: "DROP PRIMARY KEY, ADD PRIMARY KEY (Day, Id)", want: again},
+		"a column added":     {change: "ADD COLUMN Note int", want: again},
+		"a column's type":    {change: "MODIFY N varchar(9)", want: again},
+		"a cascade was made": {change: "ADD COLUMN Up int, ADD FOREIGN KEY (Up) REFERENCES %s (Id) ON UPDATE CASCADE", want: "changes its rows", forGood: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			db := openSource(t)
+			parent := harness.UniqueName("parent")
+			if _, err := db.Exec("CREATE TABLE " + parent + " (Id int PRIMARY KEY)"); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _, _ = openSource(t).Exec("DROP TABLE IF EXISTS " + parent) })
+			p, _ := ofTwo(t)
+			tables, err := describeTables(context.Background(), p.source, sourceDB, p.cfg.Mappings)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tt.change != "" {
+				p.exec(t, "ALTER TABLE "+p.table+" "+strings.Replace(tt.change, "%s", parent, 1))
+			}
 
-	ctx, r, err := takeOver(context.Background(), p.store())
-	if err != nil {
-		t.Fatal(err)
-	}
-	asSource := p.cfg
-	asSource.Type = "mysql"
-	logger := logrus.New()
-	logger.SetOutput(io.Discard)
-	s := &Snapshotter{Config: asSource, Source: p.source, Target: p.target, Tables: tables, Progress: r, Logger: logger}
-	if _, err := s.Pin(ctx); err == nil || domain.IsUnrecoverable(err) || !strings.Contains(err.Error(), "while the task was starting") {
-		t.Errorf("err = %v, want one the task starts over for", err)
-	}
-	if saved, err := r.Load(ctx, copyKey); err != nil || saved != "" {
-		t.Errorf("recorded %q (%v), want nothing", saved, err)
+			ctx, r, err := takeOver(context.Background(), p.store())
+			if err != nil {
+				t.Fatal(err)
+			}
+			asSource := p.cfg
+			asSource.Type = "mysql"
+			logger := logrus.New()
+			logger.SetOutput(io.Discard)
+			s := &Snapshotter{Config: asSource, Source: p.source, Target: p.target, Tables: tables, Progress: r, Logger: logger}
+			_, err = s.Pin(ctx)
+			if tt.want == "" {
+				if err != nil {
+					t.Errorf("err = %v, want the task started", err)
+				}
+				return
+			}
+			if err == nil || domain.IsUnrecoverable(err) != tt.forGood || !strings.Contains(err.Error(), tt.want) {
+				t.Errorf("err = %v, want %q", err, tt.want)
+			}
+			if saved, err := r.Load(ctx, copyKey); err != nil || saved != "" {
+				t.Errorf("recorded %q (%v), want nothing", saved, err)
+			}
+		})
 	}
 }
 
@@ -1114,6 +1145,19 @@ func TestADroppedDatabaseStopsTheTask(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, _ = p.run(t, bson.M{"Id": 1}, bson.M{"Id": 2, "N": 2})
+
+	// Nothing comes after this one, and an acknowledgement counts once.
+	if _, err := ddlack.Add(context.Background(), p.cfg.ID, drop, "an operator"); err != nil {
+		t.Fatal(err)
+	}
+	before := p.recorded(t, "")
+	p.exec(t, drop)
+	harness.Eventually(t, converges, func() error {
+		if p.recorded(t, "") == before {
+			return errors.New("the position is still before the statement")
+		}
+		return nil
+	})
 }
 
 func TestATableMadeAgainWithAnotherKeyStopsTheTask(t *testing.T) {

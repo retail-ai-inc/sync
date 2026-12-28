@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -20,6 +21,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo/writeconcern"
 
 	"github.com/retail-ai-inc/sync/internal/platform/config"
+	"github.com/retail-ai-inc/sync/internal/platform/dsn"
 	"github.com/retail-ai-inc/sync/internal/platform/metrics"
 	"github.com/retail-ai-inc/sync/internal/replication/app/pipeline"
 	"github.com/retail-ai-inc/sync/internal/replication/domain"
@@ -138,13 +140,18 @@ func (s *Snapshotter) Pin(ctx context.Context) (domain.Position, error) {
 	if err != nil {
 		return domain.Position{}, err
 	}
-	// The stream does not show a change made between the checks and the position.
-	if changed, err := s.changedSince(pinned.Payload, func(before, now *schema.Table) bool {
-		return newKey(before, now) || newOrder(before, now)
-	}); err != nil {
+	// The stream does not show a change made between the checks and the position, and
+	// the copy would read by the tables as they were checked.
+	database := dsn.GetDatabaseName(s.Config.Type, s.Config.SourceConnection)
+	now, err := describeTables(ctx, s.Source, database, s.Config.Mappings)
+	if err != nil {
 		return domain.Position{}, err
-	} else if changed != "" {
-		return domain.Position{}, fmt.Errorf("the primary key of %s was changed while the task was starting", changed)
+	}
+	for i, checked := range s.Tables {
+		if !slices.Equal(checked.table.PKColumns, now[i].table.PKColumns) ||
+			!reflect.DeepEqual(checked.table.Columns, now[i].table.Columns) {
+			return domain.Position{}, fmt.Errorf("%s was changed while the task was starting", checked.table)
+		}
 	}
 	s.state.Position = pinned.Payload
 	if err := s.save(ctx); err != nil {

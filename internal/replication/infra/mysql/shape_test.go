@@ -229,4 +229,10 @@ func TestADroppedDatabaseStopsADocumentTask(t *testing.T) {
 	if len(r.out) != 0 {
 		t.Error("a position past the statement was handed over")
 	}
+
+	r.AllowDDL = func(string) (bool, error) { return true, nil }
+	r.inTransaction = true
+	if err := r.OnPosSynced(header, mysql.Position{Name: "b.1", Pos: 100}, nil, false); err != nil || len(r.out) != 1 {
+		t.Errorf("%d positions (%v), want the one past an acknowledged statement", len(r.out), err)
+	}
 }

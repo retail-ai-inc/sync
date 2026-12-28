@@ -822,7 +822,11 @@ func (r *Reader) OnPosSynced(header *replication.EventHeader, pos mysql.Position
 			return err
 		}
 		if dropped != "" {
-			return r.OnDDL(header, pos, &replication.QueryEvent{Query: []byte(dropped), GSet: set})
+			if err := r.OnDDL(header, pos, &replication.QueryEvent{Query: []byte(dropped), GSet: set}); err != nil {
+				return err
+			}
+			// The acknowledgement is spent, so the position must not wait for what comes next.
+			return r.handOver(pos, set, header, heartbeatOnly)
 		}
 		if len(r.tx) > 0 {
 			if commits {
