@@ -59,6 +59,34 @@ func (qc *QueryCounter) CountMongoDBDocuments(ctx context.Context, client *mongo
 		return count, nil
 	}
 
+	filter, err := qc.filterOf(database, collection, query)
+	if err != nil {
+		return -1, err
+	}
+
+	// Log the complete query after all conditions are processed
+	queryStr := qc.buildReadableQueryString(collection, filter)
+	qc.logger.Debugf("[QueryCounter] MongoDB query: %s", queryStr)
+
+	// Log the filter being used and execute count - use the same format for consistency
+	qc.logger.Debugf("[MongoDB] SQL: %s | START: %s", queryStr, startTime.Format("15:04:05.000"))
+
+	coll := client.Database(database).Collection(collection)
+	count, err := coll.CountDocuments(ctx, filter)
+	endTime := time.Now()
+	qc.logger.Debugf("[MongoDB] RESULT: %d | END: %s | Duration: %dms", count, endTime.Format("15:04:05.000"), endTime.Sub(startTime).Milliseconds())
+
+	if err != nil {
+		qc.logger.Errorf("[QueryCounter] CountDocuments failed for %s.%s: %v",
+			database, collection, err)
+		return -1, fmt.Errorf("count documents failed: %w", err)
+	}
+
+	return count, nil
+}
+
+// filterOf is what MongoDB is asked to count by.
+func (qc *QueryCounter) filterOf(database, collection string, query *domain.CountQuery) (bson.M, error) {
 	filter := bson.M{}
 	relevantConditions := 0
 	// dropped names the conditions this could not express. A count taken with
@@ -94,7 +122,7 @@ func (qc *QueryCounter) CountMongoDBDocuments(ctx context.Context, client *mongo
 			start, finish, known := qc.namedRange(condition.Value, jst)
 			if !known {
 				dropped = append(dropped, fmt.Sprintf("%s: unknown date range %q",
-					condition.Field, condition.Value))
+					condition.Field, domain.Shown(condition.Value)))
 			} else {
 				// MongoDB stores instants in UTC, so the window is converted
 				// rather than compared in the local zone.
@@ -111,7 +139,6 @@ func (qc *QueryCounter) CountMongoDBDocuments(ctx context.Context, client *mongo
 			// matched nothing and the collection counted zero, which reads as a
 			// replica that has lost everything.
 			filter[condition.Field] = equalityFilter(condition.Value)
-			qc.logger.Debugf("[QueryCounter] Equality on %s matches %v", condition.Field, filter[condition.Field])
 		} else if condition.Field != "" && condition.Value != "" {
 			if operator, known := mongoComparisons[condition.Operator]; known {
 				filter[condition.Field] = bson.M{operator: comparableValue(condition.Value)}
@@ -123,12 +150,7 @@ func (qc *QueryCounter) CountMongoDBDocuments(ctx context.Context, client *mongo
 			// A dateRange with no field lands here, as does a condition with no
 			// value: neither can be rendered, and neither used to be reported.
 			dropped = append(dropped, fmt.Sprintf("%q on %q with the value %q",
-				condition.Operator, condition.Field, condition.Value))
-		}
-
-		// Log what was actually added to the filter for this condition
-		if currentValue, exists := filter[condition.Field]; exists {
-			qc.logger.Debugf("[QueryCounter] Added to filter: %s = %+v (type: %T)", condition.Field, currentValue, currentValue)
+				condition.Operator, condition.Field, domain.Shown(condition.Value)))
 		}
 	}
 
@@ -138,30 +160,11 @@ func (qc *QueryCounter) CountMongoDBDocuments(ctx context.Context, client *mongo
 	}
 
 	if len(dropped) > 0 {
-		return -1, fmt.Errorf("counting %s.%s: %d of its conditions cannot be "+
+		return nil, fmt.Errorf("counting %s.%s: %d of its conditions cannot be "+
 			"expressed (%s), and counting without them would answer a different "+
 			"question", database, collection, len(dropped), strings.Join(dropped, "; "))
 	}
-
-	// Log the complete query after all conditions are processed
-	queryStr := qc.buildReadableQueryString(collection, filter)
-	qc.logger.Debugf("[QueryCounter] MongoDB query: %s", queryStr)
-
-	// Log the filter being used and execute count - use the same format for consistency
-	qc.logger.Debugf("[MongoDB] SQL: %s | START: %s", queryStr, startTime.Format("15:04:05.000"))
-
-	coll := client.Database(database).Collection(collection)
-	count, err := coll.CountDocuments(ctx, filter)
-	endTime := time.Now()
-	qc.logger.Debugf("[MongoDB] RESULT: %d | END: %s | Duration: %dms", count, endTime.Format("15:04:05.000"), endTime.Sub(startTime).Milliseconds())
-
-	if err != nil {
-		qc.logger.Errorf("[QueryCounter] CountDocuments failed for %s.%s: %v",
-			database, collection, err)
-		return -1, fmt.Errorf("count documents failed: %w", err)
-	}
-
-	return count, nil
+	return filter, nil
 }
 
 // equalityFilter matches a value however the collection stores it.
@@ -179,6 +182,7 @@ func equalityFilter(value string) interface{} {
 	return value
 }
 
+// buildReadableQueryString is the count as the log may show it, see domain.Shown.
 func (qc *QueryCounter) buildReadableQueryString(collection string, filter bson.M) string {
 	if len(filter) == 0 {
 		return fmt.Sprintf("db.%s.countDocuments({})", collection)
@@ -242,7 +246,13 @@ func (qc *QueryCounter) formatValue(value interface{}) string {
 	case time.Time:
 		return fmt.Sprintf("ISODate(\"%s\")", v.Format("2006-01-02T15:04:05.000Z"))
 	case string:
-		return fmt.Sprintf("\"%s\"", v)
+		return fmt.Sprintf("\"%s\"", domain.Shown(v))
+	case bson.A:
+		shown := make([]string, len(v))
+		for i, one := range v {
+			shown[i] = qc.formatValue(one)
+		}
+		return "[" + strings.Join(shown, ", ") + "]"
 	case int, int32, int64, float32, float64:
 		return fmt.Sprintf("%v", v)
 	default:

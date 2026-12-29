@@ -2,6 +2,7 @@ package mysql
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/pingcap/tidb/pkg/parser"
@@ -36,6 +37,17 @@ const (
 	// a second on a busy source. A refusal metric that says that is a metric
 	// nobody can read.
 	ddlNotSchema
+	// ddlPass: the statement names a replicated table and the target needs
+	// nothing done for it, on a target that has no schema of its own. Unlike a
+	// skip it is said out loud, because it did happen to replicated data.
+	ddlPass
+)
+
+const (
+	// kindRowsRetained: the source dropped rows and the target keeps them.
+	kindRowsRetained = "rows_retained"
+	// kindNoTargetSchema: the target has no schema for the change to apply to.
+	kindNoTargetSchema = "no_target_schema"
 )
 
 type ddlDecision struct {
@@ -43,10 +55,15 @@ type ddlDecision struct {
 	// query is the statement rewritten with the target's names, set when the
 	// action is ddlApply.
 	query string
+	// alters names the target tables query is about, quoted.
+	alters []string
 	// reason explains a skip or a block, for the log and for the error an
 	// operator will read.
 	reason string
-	// kind is the same thing in one of a fixed set of words, for a metric
+	// what names the statement without its text: what it does, and to which of the
+	// source's tables.
+	what string
+	// kind is the same thing as reason in one of a fixed set of words, for a metric
 	// label. reason carries a database name, and a label whose values are
 	// unbounded is a series count nobody planned for.
 	kind string
@@ -101,6 +118,22 @@ func tableRefs(stmt ast.StmtNode) []*ast.TableName {
 	return nil
 }
 
+// swappedWith reports the other table of an ALTER TABLE that renames one or
+// exchanges a partition with one. What was the replicated table's name is then
+// another's rows, with its foreign keys. tableRefs leaves it out, and the SQL
+// targets go by that.
+func swappedWith(stmt ast.StmtNode) []*ast.TableName {
+	var refs []*ast.TableName
+	if alter, ok := stmt.(*ast.AlterTableStmt); ok {
+		for _, spec := range alter.Specs {
+			if spec.NewTable != nil {
+				refs = append(refs, spec.NewTable)
+			}
+		}
+	}
+	return refs
+}
+
 // isDestructive reports whether a statement removes data or the structure that
 // holds it. Such a statement is never applied to the target automatically: a
 // mistaken DROP at the source would otherwise take the disaster-recovery copy
@@ -134,6 +167,204 @@ func isDestructive(stmt ast.StmtNode) (bool, string) {
 		}
 	}
 	return false, ""
+}
+
+// planWithoutSchema decides what a schema change to a replicated table means to
+// a target that holds documents.
+//
+// Emptying or dropping a partition is how the source sheds rows it no longer
+// keeps, and the target is where they are kept, so it is passed over. That
+// covers those two statements and nothing wider: truncating the whole table is
+// as likely a mistake as a decision, exchanging a partition brings rows in that
+// the binlog never carries, and dropping a column makes the next change to an old
+// row remove the field from its document. Those stop the task, and an operator
+// lets them past.
+func planWithoutSchema(stmt ast.StmtNode, keepsDeleted bool) ddlDecision {
+	if removesOnlyPartitions(stmt) {
+		return ddlDecision{action: ddlPass, kind: kindRowsRetained,
+			reason: "removes a partition's rows from the source, and the target keeps them"}
+	}
+	if destructive, why := isDestructive(stmt); destructive {
+		return ddlDecision{action: ddlBlock, reason: why}
+	}
+	if renamesColumn(stmt) {
+		return ddlDecision{action: ddlBlock, reason: renamed}
+	}
+	if rules := addsCascade(stmt, keepsDeleted); rules != "" {
+		return ddlDecision{action: ddlBlock, reason: "adds a foreign key that changes the table's " +
+			"rows when the parent changes (" + rules + "), and MySQL does not write those changes " +
+			"to the binlog. Make it RESTRICT on the source, and correct the documents of the rows " +
+			"it has changed since"}
+	}
+	return ddlDecision{action: ddlPass, kind: kindNoTargetSchema,
+		reason: "changes the table's shape, and the target has none. Documents take " +
+			"the new shape when their row next changes; the ones already written are " +
+			"left as they are"}
+}
+
+// ChangesRows reports whether a foreign key with these rules changes the rows of
+// its own table. InnoDB carries that out without writing it to the binlog. A row
+// deleted that way is no loss to a target that keeps deleted rows.
+func ChangesRows(onUpdate, onDelete string, keepsDeleted bool) bool {
+	changes := func(rule string) bool { return rule == "CASCADE" || rule == "SET NULL" || rule == "SET DEFAULT" }
+	return changes(onUpdate) || (changes(onDelete) && (onDelete != "CASCADE" || !keepsDeleted))
+}
+
+// addsCascade gives the rules of the first foreign key a statement adds that
+// changes its table's rows, and nothing when there is none. The one written
+// beside a column counts too: MySQL 8 ignores it and later ones do not.
+func addsCascade(stmt ast.StmtNode, keepsDeleted bool) string {
+	var constraints []*ast.Constraint
+	var columns []*ast.ColumnDef
+	switch s := stmt.(type) {
+	case *ast.CreateTableStmt:
+		constraints, columns = s.Constraints, s.Cols
+	case *ast.AlterTableStmt:
+		for _, spec := range s.Specs {
+			if spec.Constraint != nil {
+				constraints = append(constraints, spec.Constraint)
+			}
+			constraints = append(constraints, spec.NewConstraints...)
+			columns = append(columns, spec.NewColumns...)
+		}
+	}
+	var keys []*ast.ReferenceDef
+	for _, constraint := range constraints {
+		keys = append(keys, constraint.Refer)
+	}
+	for _, column := range columns {
+		for _, option := range column.Options {
+			keys = append(keys, option.Refer)
+		}
+	}
+	for _, key := range keys {
+		if key == nil {
+			continue
+		}
+		onUpdate, onDelete := key.OnUpdate.ReferOpt.String(), key.OnDelete.ReferOpt.String()
+		if ChangesRows(onUpdate, onDelete, keepsDeleted) {
+			return strings.TrimSpace("ON UPDATE " + ruleOr(onUpdate) + ", ON DELETE " + ruleOr(onDelete))
+		}
+	}
+	return ""
+}
+
+// ruleOr spells out the rule of a foreign key that names none.
+func ruleOr(rule string) string {
+	if rule == "" {
+		return "NO ACTION"
+	}
+	return rule
+}
+
+// summaryOf says what a statement does and to which tables, and nothing that was
+// written in it beside their names.
+func summaryOf(stmt ast.StmtNode, defaultSchema string) string {
+	kind, detail := "a statement", ""
+	switch s := stmt.(type) {
+	case *ast.CreateTableStmt:
+		kind = "CREATE TABLE"
+	case *ast.DropDatabaseStmt:
+		return "DROP DATABASE " + s.Name.O
+	case *ast.DropTableStmt:
+		kind = "DROP TABLE"
+	case *ast.TruncateTableStmt:
+		kind = "TRUNCATE TABLE"
+	case *ast.RenameTableStmt:
+		kind = "RENAME TABLE"
+	case *ast.CreateIndexStmt:
+		kind = "CREATE INDEX"
+	case *ast.DropIndexStmt:
+		kind = "DROP INDEX"
+	case *ast.CreateViewStmt:
+		kind = "CREATE VIEW"
+	case *ast.AlterTableStmt:
+		kind = "ALTER TABLE"
+		var changes []string
+		for _, spec := range s.Specs {
+			change, known := alterations[spec.Tp]
+			if !known {
+				change = "another change"
+			}
+			if !slices.Contains(changes, change) {
+				changes = append(changes, change)
+			}
+		}
+		if len(changes) > 0 {
+			detail = " (" + strings.Join(changes, ", ") + ")"
+		}
+	}
+	var tables []string
+	for _, ref := range append(tableRefs(stmt), swappedWith(stmt)...) {
+		schema := ref.Schema.O
+		if schema == "" {
+			schema = defaultSchema
+		}
+		tables = append(tables, schema+"."+ref.Name.O)
+	}
+	if len(tables) == 0 {
+		return kind
+	}
+	return kind + " " + strings.Join(tables, ", ") + detail
+}
+
+// alterations are the parts of an ALTER TABLE that summaryOf has a name for.
+var alterations = map[ast.AlterTableType]string{
+	ast.AlterTableOption:              "table options",
+	ast.AlterTableAddColumns:          "ADD COLUMN",
+	ast.AlterTableAddConstraint:       "ADD CONSTRAINT or INDEX",
+	ast.AlterTableDropColumn:          "DROP COLUMN",
+	ast.AlterTableDropPrimaryKey:      "DROP PRIMARY KEY",
+	ast.AlterTableDropIndex:           "DROP INDEX",
+	ast.AlterTableDropForeignKey:      "DROP FOREIGN KEY",
+	ast.AlterTableModifyColumn:        "MODIFY COLUMN",
+	ast.AlterTableChangeColumn:        "CHANGE COLUMN",
+	ast.AlterTableRenameColumn:        "RENAME COLUMN",
+	ast.AlterTableRenameTable:         "RENAME",
+	ast.AlterTableAlterColumn:         "ALTER COLUMN",
+	ast.AlterTableRenameIndex:         "RENAME INDEX",
+	ast.AlterTableAddPartitions:       "ADD PARTITION",
+	ast.AlterTableDropPartition:       "DROP PARTITION",
+	ast.AlterTableTruncatePartition:   "TRUNCATE PARTITION",
+	ast.AlterTableExchangePartition:   "EXCHANGE PARTITION",
+	ast.AlterTableReorganizePartition: "REORGANIZE PARTITION",
+}
+
+// renamed is why a statement that renames a column stops a task without a schema.
+const renamed = "renames a column, and the documents already written keep the old name until each is " +
+	"renamed on the target"
+
+func renamesColumn(stmt ast.StmtNode) bool {
+	alter, ok := stmt.(*ast.AlterTableStmt)
+	if !ok {
+		return false
+	}
+	for _, spec := range alter.Specs {
+		switch spec.Tp {
+		case ast.AlterTableRenameColumn:
+			return true
+		case ast.AlterTableChangeColumn:
+			if spec.OldColumnName.Name.O != spec.NewColumns[0].Name.Name.O {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func removesOnlyPartitions(stmt ast.StmtNode) bool {
+	alter, ok := stmt.(*ast.AlterTableStmt)
+	if !ok || len(alter.Specs) == 0 {
+		return false
+	}
+	for _, spec := range alter.Specs {
+		switch spec.Tp {
+		case ast.AlterTableDropPartition, ast.AlterTableTruncatePartition:
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // replicatesSchema reports whether a database a DDL statement names is the one
@@ -178,6 +409,19 @@ func (h *MyEventHandler) targetTableFor(source string) (string, bool) {
 	return "", false
 }
 
+// keepsDeleted reports whether the task leaves alone what the source deletes from
+// a table.
+func (h *MyEventHandler) keepsDeleted(source string) bool {
+	for _, mapping := range h.mappings {
+		for _, table := range mapping.Tables {
+			if strings.EqualFold(table.SourceTable, source) {
+				return table.AdvancedSettings.IgnoreDeleteOps
+			}
+		}
+	}
+	return false
+}
+
 // planDDL decides what to do with each statement of a query event: one naming
 // no replicated table is skipped, one that would destroy replicated data is
 // blocked so an operator decides, and everything else is rewritten with the
@@ -201,17 +445,28 @@ func (h *MyEventHandler) planDDL(defaultSchema, query string) ([]ddlDecision, er
 			continue
 		}
 
+		what := summaryOf(stmt, defaultSchema) // before the names become the target's
+		if drop, ok := stmt.(*ast.DropDatabaseStmt); ok && h.rowsOnly && strings.EqualFold(drop.Name.O, h.sourceDatabase) {
+			_, why := isDestructive(stmt)
+			decisions = append(decisions, ddlDecision{action: ddlBlock, what: what, reason: why + " with every replicated table in it"})
+			continue
+		}
 		refs := tableRefs(stmt)
+		if h.rowsOnly {
+			refs = append(refs, swappedWith(stmt)...)
+		}
 		if len(refs) == 0 {
 			decisions = append(decisions, ddlDecision{
 				action: ddlSkip,
+				what:   what,
 				reason: "names no table",
 				kind:   "no_table",
 			})
 			continue
 		}
 
-		replicated := false
+		replicated, keepsDeleted := false, true
+		var alters []string
 		elsewhere := ""
 		for _, ref := range refs {
 			// An unqualified name means the database the event was issued
@@ -227,8 +482,10 @@ func (h *MyEventHandler) planDDL(defaultSchema, query string) ([]ddlDecision, er
 			}
 			if target, ok := h.targetTableFor(ref.Name.O); ok {
 				replicated = true
+				keepsDeleted = keepsDeleted && h.keepsDeleted(ref.Name.O)
 				ref.Schema = model.NewCIStr(targetDBName)
 				ref.Name = model.NewCIStr(target)
+				alters = append(alters, quoteName(targetDBName)+"."+quoteName(target))
 			}
 		}
 		if !replicated {
@@ -237,7 +494,14 @@ func (h *MyEventHandler) planDDL(defaultSchema, query string) ([]ddlDecision, er
 				reason = fmt.Sprintf("names a table in %s, which this task does not read", elsewhere)
 				kind = "another_database"
 			}
-			decisions = append(decisions, ddlDecision{action: ddlSkip, reason: reason, kind: kind})
+			decisions = append(decisions, ddlDecision{action: ddlSkip, what: what, reason: reason, kind: kind})
+			continue
+		}
+
+		if h.rowsOnly {
+			decision := planWithoutSchema(stmt, keepsDeleted)
+			decision.what = what
+			decisions = append(decisions, decision)
 			continue
 		}
 
@@ -254,7 +518,7 @@ func (h *MyEventHandler) planDDL(defaultSchema, query string) ([]ddlDecision, er
 		if err := stmt.Restore(ctx); err != nil {
 			return nil, fmt.Errorf("rewrite %q for the target: %w", query, err)
 		}
-		decisions = append(decisions, ddlDecision{action: ddlApply, query: sb.String()})
+		decisions = append(decisions, ddlDecision{action: ddlApply, query: sb.String(), alters: alters})
 	}
 	return decisions, nil
 }

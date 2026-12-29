@@ -67,8 +67,12 @@ func LookupRun(taskID string) (*domain.Run, bool) {
 }
 
 // AdvanceRun moves a recorded run to a new status. An unknown task id is
-// silently ignored.
+// silently ignored. The run keeps the summary of an error, not the error, because
+// the status endpoint answers with it to anybody signed in.
 func AdvanceRun(taskID, status, message string, err error) {
+	if err != nil {
+		err = errors.New(failureSummary(err.Error()))
+	}
 	runsLock.Lock()
 	defer runsLock.Unlock()
 	if run, exists := runs[taskID]; exists {
@@ -146,12 +150,12 @@ func execute(taskID string, id int) {
 	defer cancel()
 
 	if err := executor.Execute(ctx, id); err != nil {
-		logrus.Errorf("[BackupExecutor] Failed to execute backup task %d: %v", id, err)
+		logrus.Errorf("[BackupExecutor] Failed to execute backup task %d: %s", id, executor.Masked(err.Error()))
 		// Durable first, then the in-memory register. A caller polling the
 		// status endpoint reads the register, so advancing it first would let it
 		// see "failed" at a moment when nothing on disk says so yet — and if the
 		// process went down in that window, nothing ever would.
-		recordOutcome(id, domain.RunFailed, err.Error())
+		recordOutcome(id, domain.RunFailed, failureSummary(err.Error()))
 		recordFinish(recordID, record, domain.RunFailed, failureSummary(err.Error()), executor)
 		AdvanceRun(taskID, domain.RunFailed, "Backup execution failed", err)
 		reportOutcome(id, false, time.Now(), time.Since(started))

@@ -502,6 +502,9 @@ type binlogCheckpoint struct {
 	// reachable by repointing a task at another source, and by a task id being
 	// reused after the configuration database is restored from a backup.
 	Source string `json:"source,omitempty"`
+	// Shapes is what the replicated tables looked like at this position, for a
+	// target that is not SQL. See shape.go.
+	Shapes string `json:"shapes,omitempty"`
 }
 
 func (c *binlogCheckpoint) position() mysql.Position {
@@ -605,6 +608,9 @@ type MyEventHandler struct {
 	// by default because the two sides then drift apart silently, which is not a
 	// thing payment data may do.
 	allowKeyless bool
+	// rowsOnly means the target has no schema to carry a DDL statement to, so
+	// planDDL decides between passing one over and stopping for it.
+	rowsOnly bool
 }
 
 func (h *MyEventHandler) flavour() dialect {
@@ -740,6 +746,9 @@ func (h *MyEventHandler) targetsFor(sourceDB, sourceTable string) []string {
 type statement struct {
 	query string
 	args  []interface{}
+	// alters names the target tables a schema change is about, quoted. Empty for
+	// a change to rows.
+	alters []string
 }
 
 // buildStatement renders one row event, or reports nil when the event has

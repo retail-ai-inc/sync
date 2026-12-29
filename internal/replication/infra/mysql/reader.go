@@ -3,8 +3,12 @@ package mysql
 import (
 	"context"
 	"crypto/tls"
+	"database/sql"
 	"errors"
 	"fmt"
+	"net"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -12,13 +16,16 @@ import (
 	"github.com/go-mysql-org/go-mysql/canal"
 	"github.com/go-mysql-org/go-mysql/mysql"
 	"github.com/go-mysql-org/go-mysql/replication"
+	"github.com/go-mysql-org/go-mysql/schema"
 	mysqldriver "github.com/go-sql-driver/mysql"
 	"github.com/pingcap/tidb/pkg/parser"
+	"github.com/siddontang/go-log/loggers"
 	"github.com/sirupsen/logrus"
 
 	"github.com/retail-ai-inc/sync/internal/platform/config"
 	"github.com/retail-ai-inc/sync/internal/platform/dsn"
 	"github.com/retail-ai-inc/sync/internal/platform/metrics"
+	"github.com/retail-ai-inc/sync/internal/platform/resilience"
 	"github.com/retail-ai-inc/sync/internal/replication/domain"
 	"github.com/retail-ai-inc/sync/internal/replication/infra/checkpoint"
 )
@@ -39,6 +46,40 @@ type Reader struct {
 	// this task refuses to carry, and spends that decision. Nil refuses
 	// everything, which is what a task with no control database should do.
 	AllowDDL func(statement string) (bool, error)
+	// Render turns row events into changes for a target that is not SQL. Nil
+	// renders SQL statements. With it set, a schema change is never applied to
+	// the target, which has no schema to change.
+	Render RowRenderer
+	// OnRetained is told of every statement that removed rows from the source and
+	// was passed over so the target keeps them: its table, what it does and where
+	// it is in the binlog. Only used with Render.
+	OnRetained func(what string)
+
+	// NewKey reports whether a table as it is after a statement has its rows found
+	// by something else than before. The stream then stops at the statement: what
+	// the target holds, and its unique index, go by what was there before.
+	NewKey func(before, after *schema.Table) bool
+
+	// StartOver is asked about a statement that is refused before an acknowledgement
+	// is looked for. An error is what the stream stops with, and the statement cannot
+	// be let past.
+	StartOver func(refused string) error
+	// Source is asked for the shape of a table. Only used with Render.
+	Source *sql.DB
+
+	// shapes are the tables as they were where the stream has got to, and
+	// shapesText the same as it is stored with a position.
+	shapes     map[string]*tracked
+	shapesText string
+	// closing is the position of the COMMIT seen after the open transaction's
+	// rows. Only used with Render; see endWithoutXID.
+	closing *closingAt
+	// opened is where the event that opened the transaction ends. Its BEGIN
+	// starts there; an XA START takes that place without being reported.
+	opened uint32
+	// alone is where the first statement of the open transaction ends when it is
+	// all there is of it, and so no BEGIN. MySQL says so since 8.0.
+	alone uint64
 
 	canal *canal.Canal
 	conv  *MyEventHandler
@@ -100,11 +141,10 @@ const heartbeatEvery = 10 * time.Second
 // Open starts the binlog stream at a position, or at the current end when there
 // is none.
 //
-// The context is not used: canal takes none, and the stream is stopped by
-// Close. A context here that looked as though it controlled the stream is what
-// this signature used to imply.
-func (r *Reader) Open(_ context.Context, from domain.Position) error {
-	cfg, err := r.canalConfig()
+// The context covers opening only: canal takes none, and the stream is stopped
+// by Close.
+func (r *Reader) Open(ctx context.Context, from domain.Position) error {
+	cfg, err := r.canalConfig(ctx)
 	if err != nil {
 		return err
 	}
@@ -114,6 +154,11 @@ func (r *Reader) Open(_ context.Context, from domain.Position) error {
 		return fmt.Errorf("connect to the source: %w", err)
 	}
 	r.canal = c
+	if r.Render != nil {
+		if err := markOmitted(c); err != nil {
+			return err
+		}
+	}
 	r.flavor = cfg.Flavor
 	r.source = dsn.Endpoint(r.Config.Type, r.Config.SourceConnection)
 
@@ -136,6 +181,10 @@ func (r *Reader) Open(_ context.Context, from domain.Position) error {
 	// A starting stream begins outside any transaction, whatever the last one was
 	// doing.
 	r.inTransaction, r.ddlSharesTransaction = false, false
+	r.closing, r.opened, r.alone = nil, 0, 0
+	if err := r.loadShapes(ctx, stored.Shapes); err != nil {
+		return err
+	}
 
 	metrics.SetConnected(r.Labels, true)
 	// Only when the task lists its tables; see the MongoDB reader's copy of this.
@@ -147,27 +196,32 @@ func (r *Reader) Open(_ context.Context, from domain.Position) error {
 		// out is deliberately not closed here: the stream ends by way of fail, and
 		// closing out raced with canal.Close's final OnPosSynced — a send on a closed
 		// channel takes the process down.
-		switch {
-		case from.IsZero():
-			// Nothing recorded: the caller has made its copy and has no coordinates, so
-			// start where the log is now.
-			r.fail <- c.Run()
-		case stored.gtidSet() != nil:
-			// Preferred: the transactions themselves, which survive a failover to
-			// another server.
-			r.lastGTID = stored.GTID
-			r.fail <- c.StartFromGTID(stored.gtidSet())
-		default:
-			// File and offset name a place on one server and nowhere else, so a source
-			// that keeps GTIDs and a position that does not is a task that will not
-			// survive its next failover.
-			r.Logger.Warnf("[MySQL] Resuming from a file and offset rather than a " +
-				"GTID. That position names a place on this server and nowhere else, " +
-				"so a failover leaves it pointing at nothing and this shard has to be " +
-				"copied again. It cannot be repaired from here: a stream that did not " +
-				"start by GTID reports none, so the position stays this way.")
-			r.fail <- c.RunFrom(stored.position())
-		}
+		//
+		// So does a panic, and canal turns every change into an event on this
+		// goroutine: a row that made one of them panic ended all the other tasks too.
+		r.fail <- resilience.Guard(func() error {
+			switch {
+			case from.IsZero():
+				// Nothing recorded: the caller has made its copy and has no coordinates, so
+				// start where the log is now.
+				return c.Run()
+			case stored.gtidSet() != nil:
+				// Preferred: the transactions themselves, which survive a failover to
+				// another server.
+				r.lastGTID = stored.GTID
+				return c.StartFromGTID(stored.gtidSet())
+			default:
+				// File and offset name a place on one server and nowhere else, so a source
+				// that keeps GTIDs and a position that does not is a task that will not
+				// survive its next failover.
+				r.Logger.Warnf("[MySQL] Resuming from a file and offset rather than a " +
+					"GTID. That position names a place on this server and nowhere else, " +
+					"so a failover leaves it pointing at nothing and this shard has to be " +
+					"copied again. It cannot be repaired from here: a stream that did not " +
+					"start by GTID reports none, so the position stays this way.")
+				return c.RunFrom(stored.position())
+			}
+		})
 	}()
 
 	return nil
@@ -235,7 +289,7 @@ func (r *Reader) classify(err error) error {
 
 // canalConfig builds the stream's configuration, covering every database the
 // task maps.
-func (r *Reader) canalConfig() (*canal.Config, error) {
+func (r *Reader) canalConfig(ctx context.Context) (*canal.Config, error) {
 	cfg := canal.NewDefaultConfig()
 	if strings.EqualFold(r.Config.Type, "mariadb") {
 		cfg.Flavor = mysql.MariaDBFlavor
@@ -250,7 +304,9 @@ func (r *Reader) canalConfig() (*canal.Config, error) {
 	cfg.Addr = parsed.Addr
 	cfg.User = parsed.User
 	cfg.Password = parsed.Passwd
-	cfg.TLSConfig = tlsFor(parsed)
+	if cfg.TLSConfig, err = r.streamTLS(ctx, parsed); err != nil {
+		return nil, err
+	}
 	cfg.Dump.ExecutionPath = r.Config.DumpExecutionPath
 
 	// canal reports a synced position on this timer even when nothing changes,
@@ -273,11 +329,37 @@ func (r *Reader) canalConfig() (*canal.Config, error) {
 	// every streamed row ended up nine hours out.
 	cfg.TimestampStringLocation = time.UTC
 
+	if r.Render != nil {
+		cfg.Logger = withoutStatements{cfg.Logger}
+	}
 	return cfg, nil
+}
+
+// withoutStatements is canal's own log for a task with Render. canal passes over
+// a statement it cannot parse, a CREATE TRIGGER for one, and writes all of it out
+// before this reader is told of anything; see named. Its first two words stay.
+type withoutStatements struct{ loggers.Advanced }
+
+var leadingWords = regexp.MustCompile(`^\s*[A-Za-z]+(?:\s+[A-Za-z]+\b)?`)
+
+func (l withoutStatements) Errorf(format string, args ...interface{}) {
+	if strings.HasPrefix(format, "parse query(") {
+		kind := ""
+		if len(args) > 0 {
+			kind = leadingWords.FindString(fmt.Sprintf("%s", args[0]))
+		}
+		l.Advanced.Errorf("a statement that could not be parsed is passed over: %q and more", kind)
+		return
+	}
+	l.Advanced.Errorf(format, args...)
 }
 
 // includeTables lists the tables the stream carries, across every mapped
 // database.
+//
+// As patterns, which is what canal takes. A name may hold characters that mean
+// something else in one, a "$" above all, and written as it is its pattern
+// matched no table: the rows were copied and no later change to them arrived.
 func (r *Reader) includeTables() ([]string, error) {
 	var includes []string
 	seen := map[string]bool{}
@@ -296,11 +378,11 @@ func (r *Reader) includeTables() ([]string, error) {
 		if len(mapping.Tables) == 0 {
 			// Nothing listed for this database, so replicate all of it, including tables
 			// created after the task started.
-			add(&includes, seen, fmt.Sprintf("%s\\..*", db))
+			add(&includes, seen, fmt.Sprintf("%s\\..*", regexp.QuoteMeta(db)))
 			continue
 		}
 		for _, table := range mapping.Tables {
-			add(&includes, seen, fmt.Sprintf("%s\\.%s", db, table.SourceTable))
+			add(&includes, seen, regexp.QuoteMeta(db+"."+table.SourceTable))
 		}
 	}
 
@@ -309,7 +391,7 @@ func (r *Reader) includeTables() ([]string, error) {
 			return nil, domain.Unrecoverable(
 				"the task maps nothing and its connection string names no database")
 		}
-		add(&includes, seen, fmt.Sprintf("%s\\..*", fallback))
+		add(&includes, seen, fmt.Sprintf("%s\\..*", regexp.QuoteMeta(fallback)))
 	}
 	return includes, nil
 }
@@ -340,6 +422,7 @@ func (r *Reader) converter() *MyEventHandler {
 		discovering:      discovering,
 		sourceDatabase:   dsn.GetDatabaseName(r.Config.Type, r.Config.SourceConnection),
 		allowKeyless:     r.AllowKeyless,
+		rowsOnly:         r.Render != nil,
 	}
 	h.sink = func(stmt *statement) error {
 		if stmt == nil {
@@ -358,11 +441,12 @@ func (r *Reader) converter() *MyEventHandler {
 
 func (r *Reader) OnRow(e *canal.RowsEvent) error {
 	before := len(r.tx)
-	if err := r.conv.OnRow(e); err != nil {
+	if err := r.renderRows(e); err != nil {
 		return err
 	}
 	if len(r.tx) == before {
-		// The converter produced nothing, so no mapping covers this table.
+		// Nothing was produced: no mapping covers this table, or the task drops this
+		// kind of change.
 		metrics.CountFiltered(r.Labels, len(e.Rows))
 		return nil
 	}
@@ -377,7 +461,9 @@ func (r *Reader) OnRow(e *canal.RowsEvent) error {
 	for i := before; i < len(r.tx); i++ {
 		r.tx[i].NS = ns
 		r.tx[i].SourceTime = at
-		r.tx[i].Key = rowKey(e, i-before)
+		if r.Render == nil {
+			r.tx[i].Key = rowKey(e, i-before)
+		}
 	}
 	if len(r.tx) > before {
 		if _, seen := r.appliedSince[ns.String()]; !seen {
@@ -387,17 +473,103 @@ func (r *Reader) OnRow(e *canal.RowsEvent) error {
 	return nil
 }
 
+// renderRows adds what a row event amounts to on the target to the open
+// transaction.
+func (r *Reader) renderRows(e *canal.RowsEvent) error {
+	if r.Render == nil {
+		return r.conv.OnRow(e)
+	}
+	if len(r.conv.targetsFor(e.Table.Schema, e.Table.Name)) == 0 {
+		// The include pattern is not anchored, so a table whose name only starts with
+		// a mapped one's arrives here too.
+		return nil
+	}
+	e, at, err := r.underItsShape(e)
+	if err != nil {
+		return err
+	}
+	whole := true
+	for _, row := range e.Rows {
+		name := at.omitted(row)
+		if name == "" && at != nil {
+			name = at.missing(row)
+		}
+		if name == "" {
+			continue
+		}
+		whole = false
+		if e.Action != canal.DeleteAction {
+			return domain.Unrecoverable("a %s of %s arrived without a value for %s. The session that "+
+				"made it logged only part of the row (binlog_row_image other than FULL), and the "+
+				"rest would be written as NULL over what is there. The row is only whole on the "+
+				"source: delete this task and create it again to copy the table over",
+				e.Action, e.Table, name)
+		}
+	}
+	if e.Header != nil && e.Header.Timestamp > 0 {
+		at := time.Unix(int64(e.Header.Timestamp), 0)
+		metrics.SetReadLag(r.Labels, time.Since(at).Seconds())
+	}
+	events, err := r.Render(e, whole)
+	if err != nil {
+		return err
+	}
+	r.tx = append(r.tx, events...)
+	r.closing = nil
+	return nil
+}
+
+// closingAt is where the COMMIT that closed a transaction stands.
+type closingAt struct {
+	pos    mysql.Position
+	set    mysql.GTIDSet
+	header *replication.EventHeader
+}
+
+// endWithoutXID deals with rows still waiting when the next transaction begins.
+//
+// A table without transactions ends its changes with a COMMIT, which canal
+// reports as a position like any other statement. An XA transaction ends its
+// rows with neither that nor an XID: its outcome comes later, by itself, and
+// canal does not pass it on. A SAVEPOINT in one is reported just as a COMMIT is,
+// and taking it for one wrote rows that were then rolled back.
+func (r *Reader) endWithoutXID() error {
+	if r.Render == nil || len(r.tx) == 0 {
+		return nil
+	}
+	if r.closing == nil {
+		return domain.Unrecoverable("rows of %s were changed in an XA transaction. Its rows are "+
+			"in the binlog before it is decided whether they are kept, and the decision cannot be "+
+			"read from here, so writing them could store what was rolled back. Make these changes "+
+			"in ordinary transactions, then delete this task and create it again to copy the table "+
+			"over", r.tx[0].NS)
+	}
+	at := r.closing
+	r.closing = nil
+	return r.handOver(at.pos, at.set, at.header)
+}
+
 // OnXID marks the end of a source transaction, the only place a batch may be
 // cut. The whole transaction is handed over here.
 func (r *Reader) OnXID(header *replication.EventHeader, pos mysql.Position) error {
-	r.inTransaction = false
+	r.inTransaction, r.closing = false, nil
 	return r.handOver(pos, nil, header)
 }
 
 // OnGTID marks the start of a source transaction: it carries no rows, but
 // everything until the matching XID belongs to one transaction and is no place
 // to record a position.
-func (r *Reader) OnGTID(_ *replication.EventHeader, e mysql.BinlogGTIDEvent) error {
+func (r *Reader) OnGTID(header *replication.EventHeader, e mysql.BinlogGTIDEvent) error {
+	if err := r.endWithoutXID(); err != nil {
+		return err
+	}
+	r.opened, r.alone = 0, 0
+	if header != nil {
+		r.opened = header.LogPos
+		if gtid, ok := e.(*replication.GTIDEvent); ok && gtid.TransactionLength > 0 {
+			r.alone = uint64(header.LogPos-header.EventSize) + gtid.TransactionLength
+		}
+	}
 	r.inTransaction = true
 	// MySQL gives every DDL canal can parse a transaction of its own.
 	mariadb, ok := e.(*replication.MariadbGTIDEvent)
@@ -422,16 +594,27 @@ func (r *Reader) OnDDL(header *replication.EventHeader, pos mysql.Position, e *r
 	if header != nil && header.Timestamp > 0 {
 		ddlAt = time.Unix(int64(header.Timestamp), 0)
 	}
-	if err := r.checkReordering(string(e.Schema), string(e.Query), ddlAt); err != nil {
-		return err
+	if r.Render == nil {
+		// With Render the shape follows the stream, so nothing was read by another.
+		if err := r.checkReordering(string(e.Schema), string(e.Query), ddlAt); err != nil {
+			return err
+		}
 	}
 
 	decisions, err := r.conv.planDDL(string(e.Schema), string(e.Query))
 	if err != nil {
 		// BEGIN and COMMIT markers arrive as query events and do not parse; anything
 		// else that fails to parse means the schemas drift, so it is said loudly.
+		if r.Render != nil {
+			// The error quotes the statement; see named.
+			err = fmt.Errorf("%d bytes at %s", len(e.Query), pos)
+		}
 		r.Logger.Warnf("[MySQL] Not propagating a statement that could not be parsed: %v", err)
 		return nil
+	}
+
+	if err := r.blockNewKeys(decisions, string(e.Schema), string(e.Query)); err != nil {
+		return err
 	}
 
 	at := time.Time{}
@@ -449,31 +632,52 @@ func (r *Reader) OnDDL(header *replication.EventHeader, pos mysql.Position, e *r
 		switch decision.action {
 		case ddlNotSchema:
 			// Dropped without being counted; see notASchemaChange.
-			r.Logger.Debugf("[MySQL][DDL] Not a schema change, dropping %q", e.Query)
+			if r.Render == nil {
+				r.Logger.Debugf("[MySQL][DDL] Not a schema change, dropping %q", e.Query)
+			}
 		case ddlSkip:
 			// Not a refusal: the statement is none of this task's business, and
 			// nothing stopped. Counting it as one buried the number that means
 			// replication has halted under one that means nothing happened.
 			metrics.CountDDLSkipped(r.Labels, decision.kind)
-			r.Logger.Debugf("[MySQL][DDL] Skipping %q: %s", e.Query, decision.reason)
+			r.Logger.Debugf("[MySQL][DDL] Skipping %s: %s", r.named(e, decision, pos), decision.reason)
+		case ddlPass:
+			metrics.CountDDLSkipped(r.Labels, decision.kind)
+			r.Logger.Warnf("[MySQL][DDL] Passing over %s: it %s", r.named(e, decision, pos), decision.reason)
+			if decision.kind == kindRowsRetained && r.OnRetained != nil {
+				r.OnRetained(r.named(e, decision, pos))
+			}
 		case ddlBlock:
+			if r.StartOver != nil && !allowed {
+				if err := r.StartOver(r.named(e, decision, pos) + ", which " + decision.reason); err != nil {
+					metrics.CountSchemaRefused(r.Labels, "blocked")
+					return err
+				}
+			}
 			if !asked {
 				asked = true
-				allowed = r.acknowledged(string(e.Query))
+				allowed = r.acknowledged(string(e.Query), r.named(e, decision, pos))
 			}
 			if allowed {
 				// Passed over, never applied: the operator said they had dealt with
 				// the target, and applying a destructive statement on their say-so
 				// is the thing this whole path exists to avoid.
 				metrics.CountDDLAcknowledged(r.Labels)
-				r.Logger.Warnf("[MySQL][DDL] Passing over %q: it %s, and an operator "+
+				r.Logger.Warnf("[MySQL][DDL] Passing over %s: it %s, and an operator "+
 					"acknowledged it. The target is not being changed by this task",
-					e.Query, decision.reason)
+					r.named(e, decision, pos), decision.reason)
 				continue
 			}
 			// A refusal nobody can see is a decision nobody can audit. Debezium has no
 			// equivalent because it propagates whatever it is told to.
 			metrics.CountSchemaRefused(r.Labels, "blocked")
+			if r.Render != nil && !writtenByServer(e.Query) {
+				return domain.Unrecoverable("refusing to replicate %s, %q: it %s. Replication has "+
+					"stopped so the change can be dealt with on the target deliberately. Do that, then "+
+					"POST the statement as it was run on the source, with the values left out here, to "+
+					"/api/sync/%d/ddl-acknowledgements to let this task past it once",
+					r.named(e, decision, pos), parser.Normalize(string(e.Query), "ON"), decision.reason, r.Config.ID)
+			}
 			return domain.Unrecoverable(
 				"refusing to replicate %q: it %s. Replication has stopped so the change "+
 					"can be made on the target deliberately. Make it there, then POST the "+
@@ -486,13 +690,36 @@ func (r *Reader) OnDDL(header *replication.EventHeader, pos mysql.Position, e *r
 			r.tx = append(r.tx, &domain.Event{
 				NS:         domain.Namespace{DB: string(e.Schema)},
 				Op:         domain.OpSchema,
-				Payload:    statement{query: decision.query},
+				Payload:    statement{query: decision.query, alters: decision.alters},
 				Bytes:      len(decision.query),
 				SourceTime: at,
 			})
 		}
 	}
+	if err := r.followDDL(string(e.Schema), string(e.Query)); err != nil {
+		return err
+	}
 	return r.handOver(pos, set, header)
+}
+
+// writtenByServer reports whether a statement is in MySQL's words, as a DROP
+// TABLE is. Those are the names of the tables and nothing else, so they can be
+// shown, and have to be: they are not what the operator ran, and an
+// acknowledgement goes by the text.
+func writtenByServer(statement []byte) bool {
+	return strings.HasSuffix(strings.TrimSpace(string(statement)), "/* generated by server */") &&
+		strings.HasPrefix(string(statement), "DROP ")
+}
+
+// named says which statement a line in the log is about. With Render it is the
+// table, what is done to it and the place in the binlog, and not the text: a
+// default or a comment in it can hold what field security keeps out of the
+// documents.
+func (r *Reader) named(e *replication.QueryEvent, decision ddlDecision, pos mysql.Position) string {
+	if r.Render == nil {
+		return strconv.Quote(string(e.Query))
+	}
+	return fmt.Sprintf("%s at %s", decision.what, pos)
 }
 
 // acknowledged reports whether an operator has already dealt with a statement
@@ -501,14 +728,14 @@ func (r *Reader) OnDDL(header *replication.EventHeader, pos mysql.Position, e *r
 // An error reading the decision is not one: it says no. The alternative is
 // treating a control database that cannot be read as blanket permission to
 // skip destructive schema changes.
-func (r *Reader) acknowledged(statement string) bool {
+func (r *Reader) acknowledged(statement, named string) bool {
 	if r.AllowDDL == nil {
 		return false
 	}
 	allowed, err := r.AllowDDL(statement)
 	if err != nil {
-		r.Logger.Errorf("[MySQL][DDL] Could not read whether %q was acknowledged, so it "+
-			"is not: %v", statement, err)
+		r.Logger.Errorf("[MySQL][DDL] Could not read whether %s was acknowledged, so it "+
+			"is not: %v", named, err)
 		return false
 	}
 	return allowed
@@ -581,6 +808,38 @@ func (r *Reader) checkReordering(defaultSchema, query string, at time.Time) erro
 // events waiting it closes a transaction that produced no XID; with none it is
 // the heartbeat, carrying a position so a restart does not re-read empty log.
 func (r *Reader) OnPosSynced(header *replication.EventHeader, pos mysql.Position, set mysql.GTIDSet, _ bool) error {
+	select {
+	case <-r.done:
+		// canal calls this once more as it closes, from the goroutine closing it, while
+		// its own may still be inside a callback. Nothing reads any more, so there is
+		// nothing to hand over and the state the two would share is left alone.
+		return nil
+	default:
+	}
+	if r.Render != nil && (r.inTransaction || len(r.tx) > 0) && header != nil && header.EventType == replication.QUERY_EVENT {
+		commits, dropped, err := r.readStatement(pos, header)
+		if err != nil {
+			return err
+		}
+		if dropped != "" {
+			if err := r.OnDDL(header, pos, &replication.QueryEvent{Query: []byte(dropped), GSet: set}); err != nil {
+				return err
+			}
+			// The acknowledgement is spent, so the position must not wait for what comes next.
+			return r.handOver(pos, set, header, heartbeatOnly)
+		}
+		if len(r.tx) > 0 {
+			if commits {
+				r.closing = &closingAt{pos: pos, set: set, header: header}
+			}
+			return nil
+		}
+	}
+	if len(r.tx) > 0 && r.Render != nil {
+		// A new log file: no transaction reaches from one into the next.
+		r.inTransaction = false
+		return r.endWithoutXID()
+	}
 	if len(r.tx) > 0 {
 		r.inTransaction = false
 		return r.handOver(pos, set, header)
@@ -666,7 +925,7 @@ func (r *Reader) handOver(pos mysql.Position, set mysql.GTIDSet, header *replica
 }
 
 func (r *Reader) encode(pos mysql.Position, set mysql.GTIDSet) (string, error) {
-	cp := binlogCheckpoint{Name: pos.Name, Pos: pos.Pos, Source: r.source}
+	cp := binlogCheckpoint{Name: pos.Name, Pos: pos.Pos, Source: r.source, Shapes: r.shapesText}
 	if set != nil {
 		if text := set.String(); text != "" {
 			r.lastGTID = text
@@ -730,12 +989,52 @@ func opOf(query string) domain.Op {
 	return domain.OpSchema
 }
 
+// streamTLS decides how the stream's own connection is encrypted.
+//
+// "preferred" is the default for a source and means: encrypt when the server
+// can. The driver settles that while connecting and canal has nothing like it,
+// so the stream went in plaintext beside queries that were encrypted. The server
+// is asked over a connection of the driver's, and the stream does the same.
+func (r *Reader) streamTLS(ctx context.Context, parsed *mysqldriver.Config) (*tls.Config, error) {
+	if !strings.EqualFold(parsed.TLSConfig, "preferred") {
+		return tlsFor(parsed), nil
+	}
+	db, err := sql.Open("mysql", r.Config.SourceConnection)
+	if err != nil {
+		return nil, fmt.Errorf("connect to the source: %w", err)
+	}
+	defer db.Close()
+	cipher, err := cipherOf(ctx, db)
+	if err != nil {
+		return nil, err
+	}
+	if cipher == "" {
+		r.Logger.Warn("[MySQL] The source does not offer TLS, so the changes read from it are not " +
+			"encrypted on the way. Set tls=true to refuse such a source.")
+		return nil, nil
+	}
+	return tlsFor(&mysqldriver.Config{TLSConfig: "skip-verify"}), nil
+}
+
+// cipherOf reports what a connection is encrypted with, empty when it is not.
+func cipherOf(ctx context.Context, db *sql.DB) (string, error) {
+	var name, cipher string
+	err := db.QueryRowContext(ctx, "SHOW SESSION STATUS LIKE 'Ssl_cipher'").Scan(&name, &cipher)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil // a server built without TLS has no such status
+	}
+	if err != nil {
+		return "", fmt.Errorf("ask the source whether it encrypts connections: %w", err)
+	}
+	return cipher, nil
+}
+
 func tlsFor(cfg *mysqldriver.Config) *tls.Config {
 	switch strings.ToLower(cfg.TLSConfig) {
 	case "true":
-		host := cfg.Addr
-		if i := strings.LastIndex(host, ":"); i > 0 {
-			host = host[:i]
+		host, _, err := net.SplitHostPort(cfg.Addr)
+		if err != nil {
+			host = cfg.Addr // names no port
 		}
 		return &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}
 	case "skip-verify":

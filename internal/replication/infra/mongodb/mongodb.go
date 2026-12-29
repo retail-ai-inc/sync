@@ -10,6 +10,7 @@ import (
 	"github.com/retail-ai-inc/sync/internal/platform/config"
 	"github.com/retail-ai-inc/sync/internal/platform/dsn"
 	"github.com/retail-ai-inc/sync/internal/platform/resilience"
+	"github.com/retail-ai-inc/sync/internal/replication/domain"
 	"github.com/retail-ai-inc/sync/internal/replication/infra/directionlock"
 	"github.com/sirupsen/logrus"
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -120,6 +121,17 @@ func connectMongo(ctx context.Context, uri string) (*mongo.Client, error) {
 		return nil, err
 	}
 	return client, nil
+}
+
+// Connect dials a MongoDB target for an engine whose source is something else.
+// A connection string the driver rejects is unrecoverable: it reads the same on
+// every attempt.
+func Connect(ctx context.Context, uri string) (*mongo.Client, error) {
+	client, err := connectMongo(ctx, uri)
+	if isURIError(err) {
+		return nil, domain.Unrecoverable("connect to MongoDB: %v", err)
+	}
+	return client, err
 }
 
 func isURIError(err error) bool {
@@ -266,7 +278,8 @@ func (s *MongoDBSyncer) copyIndexes(ctx context.Context, sourceColl, targetColl 
 			if strings.Contains(errC.Error(), "already exists") {
 				indexesSkipped++
 			} else {
-				s.logger.Warnf("[MongoDB] Create index %s fail: %v", name, errC)
+				// Two documents alike in a unique index are named by their values.
+				s.logger.Warnf("[MongoDB] Create index %s fail: %v", name, WithoutValues(errC, nil, nil))
 				failed = append(failed, name)
 			}
 		} else {

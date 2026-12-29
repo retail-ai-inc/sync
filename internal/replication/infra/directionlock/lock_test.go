@@ -48,6 +48,16 @@ func (s *memoryStore) Put(_ context.Context, c Claim) error {
 	return nil
 }
 
+func (s *memoryStore) Release(_ context.Context, taskID int, owner string) error {
+	if s.putErr != nil {
+		return s.putErr
+	}
+	if s.claims[taskID].Owner == owner {
+		delete(s.claims, taskID)
+	}
+	return nil
+}
+
 func (s *memoryStore) Remove(_ context.Context, taskID int) error {
 	if s.putErr != nil {
 		return s.putErr
@@ -94,7 +104,7 @@ func TestAnUnclaimedPairIsAcquired(t *testing.T) {
 	if got := target.claims[1]; got.Role != RoleTarget || got.Peer != "tokyo:3306/shop" {
 		t.Errorf("target claim = %+v", got)
 	}
-	if got := target.claims[1].Owner; got != "syncer-osaka-0" {
+	if got := target.claims[1].Owner; !strings.HasPrefix(got, "syncer-osaka-0/") {
 		t.Errorf("owner = %q, want the process holding the claim", got)
 	}
 }
@@ -398,6 +408,210 @@ func TestReleasingLeavesOtherTasksAlone(t *testing.T) {
 
 	if _, ok := target.claims[2]; !ok {
 		t.Error("another task's claim was released too")
+	}
+}
+
+// A process suspended for long enough is replaced, and ends when it wakes. The
+// claim it finds then belongs to the run that replaced it, and taking it away
+// left that run without one: a third process could start the task beside it, and
+// so could a task the other way round.
+func TestARunThatWasReplacedLeavesTheClaimToTheNextOne(t *testing.T) {
+	for _, tc := range []struct {
+		name, by string
+		cut      bool
+	}{
+		{"by another process", "pod-b", false},
+		// A run that did not stop in time, or a pod that came back under its name.
+		{"by one of the same name", "pod-a", false},
+		// Its connections did not outlive the pause, so nothing tells it.
+		{"without being told", "pod-a", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			tokyo, osaka := &brokenStore{SQLStore: sqlStore(t)}, sqlStore(t)
+			tokyo.Address = "tokyo:3306/shop"
+			now := fixedNow
+			run := func(taskID int, process string, source, target Store) *Guard {
+				return &Guard{TaskID: taskID, Source: source, Target: target, Owner: process,
+					Now: func() time.Time { return now }}
+			}
+
+			replaced := run(1, "pod-a", tokyo, osaka)
+			if err := replaced.Acquire(ctx); err != nil {
+				t.Fatalf("Acquire: %v", err)
+			}
+			now = now.Add(ConcurrentAfter + time.Minute)
+			next := run(1, tc.by, tokyo, osaka)
+			if err := next.Acquire(ctx); err != nil {
+				t.Fatalf("an abandoned task could not be taken over: %v", err)
+			}
+
+			// The first one wakes: its heartbeat is overdue, and then it stops.
+			now = now.Add(10 * time.Second)
+			tokyo.before = tc.cut
+			if err := replaced.Heartbeat(ctx); err == nil || IsConcurrent(err) == tc.cut {
+				t.Errorf("Heartbeat = %v", err)
+			}
+			tokyo.before = false
+			if err := replaced.Release(ctx); err != nil {
+				t.Errorf("Release: %v", err)
+			}
+
+			for _, store := range []Store{tokyo, osaka} {
+				claims, err := store.Claims(ctx)
+				if err != nil || len(claims) != 1 || claims[0].Owner != next.owner() {
+					t.Errorf("%s holds %+v (%v), want the claim of the run that is replicating",
+						store.Endpoint(), claims, err)
+				}
+			}
+			if err := run(1, "pod-c", tokyo, osaka).Acquire(ctx); !IsConcurrent(err) {
+				t.Errorf("a third process got %v, want it refused", err)
+			}
+			if err := run(2, "pod-c", osaka, tokyo).Acquire(ctx); !IsBlocking(err) {
+				t.Errorf("a task the other way round got %v, want it refused", err)
+			}
+
+			// The one that is replicating refreshes its claim, and gives it up when it ends.
+			now = now.Add(HeartbeatInterval)
+			if err := next.Heartbeat(ctx); err != nil {
+				t.Errorf("the run that is replicating could not refresh its claim: %v", err)
+			}
+			if err := next.Release(ctx); err != nil {
+				t.Errorf("Release: %v", err)
+			}
+			if claims, _ := tokyo.Claims(ctx); len(claims) != 0 {
+				t.Errorf("claims left behind: %+v", claims)
+			}
+		})
+	}
+}
+
+// A suspended process can wake at any moment while another one takes its task
+// over, and refreshes its claim. Whoever writes first has the task: a claim that
+// was abandoned when it was read may be live by the time it is written over.
+func TestATaskIsNotTakenFromAProcessThatHasJustWoken(t *testing.T) {
+	for step, wakes := range []string{"before the other looks", "between its two reads",
+		"before it writes", "between its two writes"} {
+		t.Run(wakes, func(t *testing.T) {
+			ctx := context.Background()
+			tokyo, osaka := sqlStore(t), sqlStore(t)
+			tokyo.Address = "tokyo:3306/shop"
+			now := fixedNow
+			suspended := &Guard{TaskID: 1, Source: tokyo, Target: osaka, Owner: "pod-a",
+				Now: func() time.Time { return now }}
+			if err := suspended.Acquire(ctx); err != nil {
+				t.Fatalf("Acquire: %v", err)
+			}
+			now = now.Add(ConcurrentAfter + time.Minute)
+
+			var refreshed error
+			calls := 0
+			wake := func() {
+				if calls == step {
+					refreshed = suspended.Heartbeat(ctx)
+				}
+				calls++
+			}
+			other := &Guard{TaskID: 1, Source: &interruptedStore{tokyo, wake},
+				Target: &interruptedStore{osaka, wake}, Owner: "pod-b", Now: suspended.Now}
+			taken := other.Acquire(ctx)
+
+			holder, loser := suspended, other
+			if step == 3 { // the one place where the other was there first
+				holder, loser = other, suspended
+			}
+			for _, tried := range []struct {
+				who *Guard
+				err error
+			}{{suspended, refreshed}, {other, taken}, {holder, holder.Heartbeat(ctx)}, {loser, loser.Heartbeat(ctx)}} {
+				if tried.who == holder && tried.err != nil || tried.who == loser && !IsConcurrent(tried.err) {
+					t.Errorf("%s got %v, and the task is with %s", tried.who.owner(), tried.err, holder.owner())
+				}
+			}
+			for _, store := range []Store{tokyo, osaka} {
+				if claims, err := store.Claims(ctx); err != nil || len(claims) != 1 || claims[0].Owner != holder.owner() {
+					t.Errorf("%s holds %+v (%v), want the claim of %s", store.Endpoint(), claims, err, holder.owner())
+				}
+			}
+		})
+	}
+}
+
+// interruptedStore lets something else happen before each read and write.
+type interruptedStore struct {
+	*SQLStore
+	before func()
+}
+
+func (s *interruptedStore) Claims(ctx context.Context) ([]Claim, error) {
+	s.before()
+	return s.SQLStore.Claims(ctx)
+}
+
+func (s *interruptedStore) Put(ctx context.Context, c Claim) error {
+	s.before()
+	return s.SQLStore.Put(ctx, c)
+}
+
+// A refresh that failed may have been written all the same. The claim is this
+// run's either way.
+func TestAClaimWhoseRefreshSeemedToFailIsStillThisRuns(t *testing.T) {
+	ctx := context.Background()
+	source, target := sqlStore(t), &brokenStore{SQLStore: sqlStore(t)}
+	g := &Guard{TaskID: 1, Source: source, Target: target, Owner: "pod-a"}
+	if err := g.Acquire(ctx); err != nil {
+		t.Fatalf("Acquire: %v", err)
+	}
+
+	target.after = true
+	if err := g.Heartbeat(ctx); err == nil || IsConcurrent(err) {
+		t.Fatalf("Heartbeat = %v, want the failure the store reported", err)
+	}
+	target.after = false
+	if err := g.Heartbeat(ctx); err != nil {
+		t.Errorf("the run could not refresh its own claim: %v", err)
+	}
+	if err := g.Release(ctx); err != nil {
+		t.Fatalf("Release: %v", err)
+	}
+	if claims, _ := target.Claims(ctx); len(claims) != 0 {
+		t.Errorf("claims left behind: %+v", claims)
+	}
+}
+
+// brokenStore is one whose connection breaks while a claim is written: before
+// the server has it, or only before its answer arrives.
+type brokenStore struct {
+	*SQLStore
+	before, after bool
+}
+
+func (s *brokenStore) Put(ctx context.Context, c Claim) error {
+	broke := errors.New("the connection broke")
+	if s.before {
+		return broke
+	}
+	if err := s.SQLStore.Put(ctx, c); err != nil || !s.after {
+		return err
+	}
+	return broke
+}
+
+// A version from before runs had names recorded the process alone. The process
+// that is upgraded must not wait for its own claim to go stale, and no other may
+// take it for its own.
+func TestAClaimOfAnEarlierVersionIsKnownByItsProcess(t *testing.T) {
+	for process, ours := range map[string]bool{"pod-a": true, "pod": false, "pod-a/b": false, "pod-b": false} {
+		source, target := sqlStore(t), sqlStore(t)
+		earlier := Claim{TaskID: 1, Role: RoleTarget, Peer: source.Endpoint(), Owner: "pod-a", UpdatedAt: fixedNow}
+		if err := target.Put(context.Background(), earlier); err != nil {
+			t.Fatal(err)
+		}
+		g := &Guard{TaskID: 1, Source: source, Target: target, Owner: process,
+			Now: func() time.Time { return fixedNow.Add(time.Second) }}
+		if err := g.Acquire(context.Background()); (err == nil) != ours || err != nil && !IsConcurrent(err) {
+			t.Errorf("%s gets %v, want the claim of pod-a taken over: %v", process, err, ours)
+		}
 	}
 }
 

@@ -22,8 +22,19 @@ import (
 // this package that corrupts data without producing an error: with anything
 // other than FULL the binlog carries only the columns that changed, and the
 // UPDATE this syncer builds writes the rest as NULL over values nobody touched.
+//
+// The setting is the server's, and other packages' tests replicate out of the
+// source meanwhile: one that started in that moment was refused as well. Nothing
+// reads the target's binlog, so it is the source here, with databases of its own
+// because a task may not go against the direction of the others.
 func TestAMinimalRowImageStopsTheTaskBeforeItCopiesAnything(t *testing.T) {
-	source := open(t, harness.MySQLSource, sourceDB)
+	source := open(t, harness.MySQLTarget, targetDB)
+	table := harness.UniqueName("rowimage")
+	from, to := table+"_from", table+"_to"
+	for _, database := range []string{from, to} {
+		mustExec(t, source, "CREATE DATABASE "+database)
+		t.Cleanup(func() { _, _ = source.Exec("DROP DATABASE " + database) })
+	}
 
 	var name, was string
 	if err := source.QueryRow("SHOW GLOBAL VARIABLES LIKE 'binlog_row_image'").
@@ -35,7 +46,9 @@ func TestAMinimalRowImageStopsTheTaskBeforeItCopiesAnything(t *testing.T) {
 		_, _ = source.Exec("SET GLOBAL binlog_row_image = ?", was)
 	})
 
-	cfg := syncTask(t, harness.UniqueName("rowimage"))
+	cfg := syncTask(t, table)
+	cfg.SourceConnection = strings.Replace(cfg.TargetConnection, "/"+targetDB, "/"+from, 1)
+	cfg.TargetConnection = strings.Replace(cfg.TargetConnection, "/"+targetDB, "/"+to, 1)
 	logger := logrus.New()
 	logger.SetLevel(logrus.ErrorLevel)
 

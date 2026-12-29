@@ -72,6 +72,9 @@ Create standalone databases outside of your production database servers with the
 - For MySQL/MariaDB sources:
   - A MySQL or MariaDB instance with binlog enabled (ROW or MIXED format recommended) and a user with replication privileges.
   - A target MySQL or MariaDB instance with write permissions.
+- For MySQL to MongoDB:
+  - A MySQL source as above, with `binlog_row_image=FULL` and `gtid_mode=ON`.
+  - A MongoDB target that is a replica set or a sharded cluster. Each collection must already exist, with a unique index on the source table's auto-increment column (or on its whole primary key when it has none). The index must cover every document: not partial and not sparse. When that key holds a text, neither the collection nor the index may have a collation.
 - For PostgreSQL sources:
   - A PostgreSQL instance with logical replication enabled and a replication slot created.
   - A target PostgreSQL instance with write permissions.
@@ -145,6 +148,29 @@ Upon restart, the tool resumes from the stored state (resume token for MongoDB, 
 
 - MongoDB: MongoDB Change Streams require a replica set or sharded cluster. See [Convert Standalone to Replica Set](https://www.mongodb.com/docs/manual/tutorial/convert-standalone-to-replica-set/).
 - MySQL/MariaDB: MySQL/MariaDB binlog-based incremental sync requires ROW binlog format and `binlog_row_image=FULL`. With `MINIMAL` the binlog carries only the changed columns, which cannot be told apart from real NULLs, so a task refuses to start rather than write NULL over columns nobody touched.
+- MySQL/MariaDB connections use `tls=preferred` unless the task says otherwise (a `mysql-mongodb` task has a stricter default, see below): the queries and the binlog stream are both encrypted when the source offers TLS, without checking its certificate, and in plaintext when it does not (the log says so). Set `tls=true` to require TLS and check the certificate.
+- MySQL to MongoDB (task type `mysql-mongodb`): Each row becomes one document with the table's column names. The task must list its tables.
+  - Both connections use TLS and check the certificate unless the task says otherwise. For a server without a certificate this computer trusts, set `"tls"` in `sourceConn` or `targetConn`: `"skip-verify"` encrypts without checking it, `"false"` does not encrypt.
+  - `DECIMAL` is stored as `Decimal128`, integers as `long`, and dates and times as UTC dates. A date holds milliseconds, so a `DATETIME` or `TIMESTAMP` finer than that also gets a `<column>Raw` field with the full text. A value with no exact equivalent stops the task. A table without an auto-increment column whose primary key holds such a finer `DATETIME` or `TIMESTAMP` is refused.
+  - The source account reads the database and its binlog, and writes one small table there, which keeps two tasks from replicating against each other. The target account needs `readWrite` on its database:
+    ```sql
+    GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO 'sync'@'%';
+    GRANT SELECT ON shop.* TO 'sync'@'%';
+    GRANT CREATE, INSERT, UPDATE, DELETE ON shop._sync_direction_lock TO 'sync'@'%';
+    ```
+  - Emptying or dropping a partition on the source is passed over and logged; the documents stay. Truncating, dropping or renaming the table, putting another in its place, dropping or renaming a column (writing its name in other letters is that too), exchanging a partition, and changing the columns of the primary key, their types or their `AUTO_INCREMENT` stop the task, and so does dropping the database. The error shows the statement without its values. Once the target is dealt with, `POST /api/sync/{id}/ddl-acknowledgements` with `{"statement": "..."}`, its text as it was run, lets the task past it once. For a `DROP TABLE` it is the text the error shows, which MySQL wrote. During the first copy none of these can be let past: delete the task and create it again, and the copy starts over.
+  - Do not empty the table or empty or drop partitions until the first copy has finished: rows cleared before the copy reaches them are in neither the copy nor the binlog. Rows removed by `ON DELETE CASCADE` meanwhile are lost to it in the same way. Rows removed with `DELETE` are kept, and reorganizing partitions is safe.
+  - A column added with a default reaches a document with the next change to its row. To give it to the older ones: `db.orders.updateMany({memo: {$exists: false}}, {$set: {memo: "none"}})`.
+  - A source transaction of more than 2,000 rows is written as several on the target, so a reader there can see part of it for a while.
+  - These stop the task, because the binlog does not hold enough to follow them: a session that logs statements or partial rows (`binlog_format`, `binlog_row_image`), rows changed in an XA transaction, a foreign key that changes the table's own rows (`CASCADE`, `SET NULL`; also one added while the task runs), and a source restored to an earlier time.
+  - These are not noticed: documents edited on the target by hand, and one auto-increment value given by hand to rows in two partitions, which share a document.
+  - Deletes are replicated unless the table sets `ignoreDeleteOps`. Set it for an archive.
+  - A field security rule has to name a column and a type, and none may cover a column of the primary key, or the task does not start. The first copy keeps the primary key of the last row it copied in MongoDB, readable, to go on from after a stop.
+  - The first copy reads small batches in primary key order and resumes where it stopped. Keep the source's binlog for longer than the copy takes.
+  - When the source's binlog no longer reaches back to where the task stopped, the task stops and says so. Delete the task and create it again: it copies the table once more over the documents that are there and removes none. Rows that were written and cleared on the source while the task was stopped are in neither, so check for those first.
+  - With row count monitoring on, a table that names a date column is in the daily summary, as for MongoDB: yesterday's rows are counted on both sides and the result is part of the daily message to Slack. It is sent at 00:05 JST, or at the time set in the console. Name the column in the table's settings, and index it on the collection:
+    `"countQuery": {"conditions": [{"table": "orders", "field": "order_date", "operator": "dateRange", "value": "daily"}]}`
+  - The per-minute row counts, consistency checks and task progress do not cover this task type yet.
 - PostgreSQL: PostgreSQL incremental sync requires logical replication enabled with a replication slot.
 - Redis: Redis sync supports standalone, Sentinel and Cluster setups. Keyspace notifications are not a durable log, so a periodic full reconciliation pass is what makes the copy converge; Redis has no offset to resume from after an interruption.
 
@@ -260,7 +286,7 @@ had a cap it did not have.
 | `SYNC_TOKEN_SECRET` | Signing secret for API tokens. Without it a generated one is used, so tokens do not survive a restart. |
 | `SYNC_FIELD_KEY` | 32-byte key, base64 or hex, that encrypts the fields a task marks `encrypted`. `SYNC_CONFIG_KEY` is used when this is unset. A task that marks a field `encrypted` and has neither will not start. |
 | `SYNC_PASSWORD_ITERATIONS` | Work factor for hashing the interface's own passwords. The default costs a noticeable fraction of a second per login; lower it only on slower hardware. |
-| `SYNC_LAG_ALERT_SECONDS` | Replication lag, in seconds, past which a task is reported as alerting. |
+| `SYNC_LAG_ALERT_SECONDS` | Replication lag, in seconds, past which a task is reported as alerting. A task that has heard nothing from its source for as long, and for at least three minutes, is reported too. A task that stops for good, or that runs and then stops three times within six hours, is reported whatever its lag. |
 | `SYNC_MONGO_NO_TRANSACTION` | `1` applies each MongoDB batch as a bare bulk write rather than inside a transaction. A batch interrupted part way is then applied in part while the position moves past it, so the target is quietly missing changes. It exists because a batch spanning shards is a two-phase commit and that cost is a measurement, not an opinion — set it only once the cost has been measured on the cluster in question, and run the consistency check while it is set. Startup warns whenever it is on. |
 | `SYNC_VERIFY_INTERVAL` | How often to compare each table against its source, e.g. `1h`. Unset means never. |
 | `SYNC_VERIFY_REPAIR` | `true` to also repair the differences the comparison finds, rather than only report them. |

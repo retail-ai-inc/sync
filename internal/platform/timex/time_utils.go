@@ -9,6 +9,11 @@ import (
 	"time"
 )
 
+var date = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$`)
+
+// IsDate reports whether a text is a date, with or without a time.
+func IsDate(text string) bool { return date.MatchString(text) }
+
 // ReplaceDatePlaceholdersWithDate replaces date placeholders in a pattern with
 // the specified date. The braced forms — {YYYY}, {MM}, {DD} and their lower-
 // case spellings — are unambiguous.

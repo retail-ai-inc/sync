@@ -111,26 +111,35 @@ func TestTheSQLStoreKeepsOneClaimPerTask(t *testing.T) {
 // an endpoint hostage for ever, which would stop replication with no way to
 // restart it short of editing the table by hand.
 func TestAnUnreadableTimestampIsTreatedAsLongPast(t *testing.T) {
-	s := sqlStore(t)
-	ctx := context.Background()
-	if _, err := s.Claims(ctx); err != nil { // create the table
-		t.Fatalf("Claims: %v", err)
-	}
-	if _, err := s.DB.ExecContext(ctx,
-		"INSERT INTO _sync_direction_lock (task_id, role, peer, owner, updated_at) "+
-			"VALUES (9, 'source', 'p', 'o', 'not a timestamp')"); err != nil {
-		t.Fatalf("insert: %v", err)
-	}
+	// All but the last come after fixedNow as a text.
+	for _, at := range []string{"not a timestamp", "2026-08-22T10:00:01", "2026-08-22T10:00:01+0000",
+		"2026-99-99T99:99:99Z", ""} {
+		t.Run(at, func(t *testing.T) {
+			s := sqlStore(t)
+			ctx := context.Background()
+			if _, err := s.Claims(ctx); err != nil { // create the table
+				t.Fatalf("Claims: %v", err)
+			}
+			if _, err := s.DB.ExecContext(ctx,
+				"INSERT INTO _sync_direction_lock (task_id, role, peer, owner, updated_at) "+
+					"VALUES (9, 'source', 'p', 'o', ?)", at); err != nil {
+				t.Fatalf("insert: %v", err)
+			}
 
-	claims, err := s.Claims(ctx)
-	if err != nil {
-		t.Fatalf("Claims: %v", err)
-	}
-	if len(claims) != 1 {
-		t.Fatalf("claims = %v", claims)
-	}
-	if claims[0].Fresh(fixedNow, DefaultStaleAfter) {
-		t.Error("a row with an unreadable timestamp was reported fresh")
+			claims, err := s.Claims(ctx)
+			if err != nil {
+				t.Fatalf("Claims: %v", err)
+			}
+			if len(claims) != 1 {
+				t.Fatalf("claims = %v", claims)
+			}
+			if claims[0].Fresh(fixedNow, DefaultStaleAfter) {
+				t.Error("a row with an unreadable timestamp was reported fresh")
+			}
+			if err := s.Put(ctx, Claim{TaskID: 9, Role: RoleSource, Peer: "p", Owner: "another", UpdatedAt: fixedNow}); err != nil {
+				t.Errorf("its task cannot be run by another process: %v", err)
+			}
+		})
 	}
 }
 
@@ -412,8 +421,10 @@ func TestAHeldClaimIsAConcurrentConflict(t *testing.T) {
 	if IsBlocking(err) {
 		t.Error("a held claim reported itself blocking")
 	}
-	if conflict.Endpoint != "osaka:3306/shop" {
-		t.Errorf("the conflict names %q", conflict.Endpoint)
+	// The store does not say whose claim it is, so the message must not either: it
+	// used to read "claimed by task 0 as its  of , held by ".
+	if said := err.Error(); !strings.HasSuffix(said, "holds its claim, on osaka:3306/shop") {
+		t.Errorf("the conflict reads %q", said)
 	}
 }
 

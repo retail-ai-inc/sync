@@ -63,9 +63,10 @@ func changeStreamActivity(syncTaskID int) map[string]*domain.ChangeStreamInfo {
 	}
 
 	// A task that is not running has no live streams, whatever its counters say.
+	// One that was of another kind before can have said so as that kind.
 	running := true
 	for _, sample := range metrics.Default.Snapshot(metrics.TaskUp) {
-		if sample.Labels["task"] == task {
+		if sample.Labels["task"] == task && sample.Labels["engine"] == "mongodb" {
 			running = sample.Value != 0
 		}
 	}

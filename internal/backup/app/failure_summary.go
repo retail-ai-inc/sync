@@ -2,12 +2,13 @@ package app
 
 import "strings"
 
-// What Slack is told about a backup that failed.
+// What Slack, the console and the control database are told about a backup that
+// failed.
 //
 // The error itself never goes there. It repeats the output of the command that
 // failed, which can hold a password or a token in any form. The words below are
-// looked for in it, and only what stands beside them is sent. The whole error is
-// in the log.
+// looked for in it, and only what stands beside them is told. The whole error
+// is in the log, with the job's own credentials masked.
 
 type phrase struct{ in, says string }
 
@@ -31,6 +32,7 @@ var failedSteps = []phrase{
 var failureCauses = []phrase{
 	{"no table was selected", "no table was selected"},
 	{"unsupported database type", "the database type is not supported"},
+	{"it has to be host:port", "the address is not host:port"},
 	{"open backup credentials", "the credentials could not be read"},
 	{"access denied", "access denied"},
 	{"accessdenied", "access denied"},

@@ -237,3 +237,15 @@ func TestBothStoredTimestampFormatsAreRead(t *testing.T) {
 		t.Errorf("the error does not name the format this writes: %v", err)
 	}
 }
+
+func TestIsDate(t *testing.T) {
+	for text, want := range map[string]bool{
+		"2026-12-24": true, "2026-12-24 15:00": true, "2026-12-24 15:00:00": true,
+		"2026-12-24T15:00:00.000Z": true, "2026-12-24T15:00:00+09:00": true,
+		"": false, "20261224": false, "2026-12-24 a@example.com": false, "a 2026-12-24": false, "2026-12-24\na": false,
+	} {
+		if got := IsDate(text); got != want {
+			t.Errorf("IsDate(%q) = %t, want %t", text, got, want)
+		}
+	}
+}

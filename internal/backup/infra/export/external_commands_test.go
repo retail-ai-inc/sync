@@ -1,6 +1,7 @@
 package export
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net/url"
@@ -9,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/sirupsen/logrus"
 
 	"github.com/retail-ai-inc/sync/internal/backup/infra/transfer"
 )
@@ -725,6 +728,100 @@ func TestExecuteExternalMySQLCSVReportsAFailingQuery(t *testing.T) {
 
 	if err == nil {
 		t.Fatal("executeExternalMySQLCSV() = nil, want the non-zero exit")
+	}
+}
+
+// The converter can be what failed, or can say something while mysql fails, and
+// its last line has no end either way.
+func TestWhatTheCSVConverterSaysIsPassedOnWhateverBecameOfMySQL(t *testing.T) {
+	for name, tc := range map[string]struct {
+		mysql string
+		exit  int
+		want  string
+	}{
+		"mysql completed":     {mysql: "echo a", want: "python csv conversion failed: exit status 3: no use of ***"},
+		"mysql failed":        {mysql: "echo why >&2", exit: 1, want: "mysql command failed: exit status 1: why"},
+		"mysql did not start": {want: "failed to start mysql command"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			binDir := stubPATH(t)
+			if tc.mysql != "" {
+				stubBin(t, binDir, "mysql", tc.mysql, tc.exit)
+			}
+			stubBin(t, binDir, "python3", "cat >/dev/null; printf 'no use of hunter2' >&2", 3)
+			cfg := mysqlBackupConfig("csv", "", "")
+			e := newExecutor()
+			e.credentials = newMasker(cfg)
+
+			var err error
+			passed := passedOn(t, func() {
+				err = e.executeExternalMySQLCSV(context.Background(), "h", "3306", "svc", "hunter2", "app",
+					"orders", filepath.Join(t.TempDir(), "orders.csv"), cfg)
+			})
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("err = %v, want %q", err, tc.want)
+			}
+			if !strings.Contains(passed, "no use of ***") {
+				t.Errorf("passed on %q, want what the converter said", passed)
+			}
+		})
+	}
+}
+
+// The line that says which command is run repeats its arguments, and somebody
+// typed them: the address the host is read out of, and the database.
+func TestTheLineThatNamesTheCommandHoldsNoPassword(t *testing.T) {
+	const address, database = "u:hun@ter2@tokyo:3306/app", "app?password=other"
+	for name, run := range map[string]func(e *BackupExecutor, cfg ExecutorBackupConfig, out string) error{
+		"mysqldump": func(e *BackupExecutor, cfg ExecutorBackupConfig, out string) error {
+			host, port, user, password, err := buildMySQLConnectionString(address, "svc", "hunter2")
+			if err != nil {
+				return err
+			}
+			return e.executeExternalMySQLDump(context.Background(), host, port, user, password, database, "orders", out, cfg)
+		},
+		"mysql": func(e *BackupExecutor, cfg ExecutorBackupConfig, out string) error {
+			host, port, user, password, err := buildMySQLConnectionString(address, "svc", "hunter2")
+			if err != nil {
+				return err
+			}
+			return e.executeExternalMySQLCSV(context.Background(), host, port, user, password, database, "orders", out, cfg)
+		},
+		"mongoexport": func(e *BackupExecutor, cfg ExecutorBackupConfig, out string) error {
+			return e.executeExternalMongoExportWithOptions(context.Background(),
+				"mongodb://svc:hunter2@tokyo/?tlsCertificateKeyFilePassword=other", "app", "orders", out, cfg)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			binDir := stubPATH(t)
+			body := "echo a"
+			if name == "mongoexport" {
+				body = mongoexportStubBody
+			}
+			stubBin(t, binDir, name, body, 0)
+			linkRealBinary(t, binDir, "python3")
+
+			var logged bytes.Buffer
+			previous := logrus.StandardLogger().Out
+			logrus.SetOutput(&logged)
+			t.Cleanup(func() { logrus.SetOutput(previous) })
+
+			cfg := mysqlBackupConfig("", "", "")
+			cfg.Database.URL = address
+			e := newExecutor()
+			e.credentials = newMasker(cfg)
+			if err := run(e, cfg, filepath.Join(t.TempDir(), "orders.json")); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(logged.String(), "Executing: "+name) || !strings.Contains(logged.String(), "tokyo") {
+				t.Errorf("the log does not name the command and its host: %s", logged.String())
+			}
+			for _, secret := range []string{"hun", "ter2", "other"} {
+				if strings.Contains(logged.String(), secret) {
+					t.Errorf("the log holds %q: %s", secret, logged.String())
+				}
+			}
+		})
 	}
 }
 

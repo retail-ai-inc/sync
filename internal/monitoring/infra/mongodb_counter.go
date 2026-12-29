@@ -51,7 +51,7 @@ func CountAndLogMongoDB(ctx context.Context, sc config.SyncConfig, log *logrus.L
 						countQuery = &domain.CountQuery{
 							Conditions: conditionsList,
 						}
-						log.Debugf("[Monitor] Using conditions for %s: %+v",
+						log.Debugf("[Monitor] Using conditions for %s: %v",
 							tblMap.SourceTable, countQuery.Conditions)
 					}
 				}
@@ -161,31 +161,10 @@ func CountAndLogMongoDB(ctx context.Context, sc config.SyncConfig, log *logrus.L
 	}
 }
 
+// getMongoDBActiveChangeStreams names the change streams that the server runs. The
+// operations themselves stay out of the log: they are those of every client, with
+// the values each of them looks for.
 func getMongoDBActiveChangeStreams(ctx context.Context, client *mongo.Client) ([]string, int, error) {
-	var fullResult bson.M
-	err := client.Database("admin").RunCommand(ctx, bson.D{{Key: "currentOp", Value: 1}, {Key: "active", Value: true}}).Decode(&fullResult)
-	if err != nil {
-		return nil, 0, fmt.Errorf("run full currentOp command failed: %w", err)
-	}
-
-	if data, err := json.Marshal(fullResult); err == nil {
-		logrus.Debugf("[MongoDB Monitor] Full currentOp result: %s", string(data))
-
-		if inprog, ok := fullResult["inprog"].(bson.A); ok && len(inprog) > 0 {
-			if first, ok := inprog[0].(bson.M); ok {
-				if firstData, err := json.Marshal(first); err == nil {
-					logrus.Debugf("[MongoDB Monitor] Sample operation: %s", string(firstData))
-				}
-
-				keys := make([]string, 0)
-				for k := range first {
-					keys = append(keys, k)
-				}
-				logrus.Debugf("[MongoDB Monitor] Available fields: %v", keys)
-			}
-		}
-	}
-
 	cmd := bson.D{
 		{Key: "currentOp", Value: 1},
 		{Key: "active", Value: true},
@@ -198,7 +177,7 @@ func getMongoDBActiveChangeStreams(ctx context.Context, client *mongo.Client) ([
 	}
 
 	var result bson.M
-	err = client.Database("admin").RunCommand(ctx, cmd).Decode(&result)
+	err := client.Database("admin").RunCommand(ctx, cmd).Decode(&result)
 	if err != nil {
 		return nil, 0, fmt.Errorf("run filtered currentOp command failed: %w", err)
 	}
@@ -231,10 +210,6 @@ func getMongoDBActiveChangeStreams(ctx context.Context, client *mongo.Client) ([
 				if isChangeStream {
 					csCount++
 					activeStreams = append(activeStreams, changeStreamInfo)
-
-					if csData, err := json.Marshal(opDoc); err == nil {
-						logrus.Debugf("[MongoDB Monitor] Found ChangeStream: %s", string(csData))
-					}
 				}
 			}
 		}
@@ -261,140 +236,134 @@ func LogYesterdayMongoDBVolume(ctx context.Context, sc config.SyncConfig, log *l
 	srcDBName := dsn.GetDatabaseName(sc.Type, sc.SourceConnection)
 	tgtDBName := dsn.GetDatabaseName(sc.Type, sc.TargetConnection)
 
-	for _, mapping := range sc.Mappings {
-		for _, tblMap := range mapping.Tables {
-			var originalConditions []domain.CountCondition
-			var hasDateRangeCondition bool
-			var dateRangeField string
+	for _, tblMap := range mappedTables(sc.Mappings) {
+		var originalConditions []domain.CountCondition
+		var hasDateRangeCondition bool
+		var dateRangeField string
 
-			if len(tblMap.CountQuery) > 0 {
-				if conditions, ok := tblMap.CountQuery["conditions"]; ok {
-					conditionBytes, err := json.Marshal(conditions)
-					if err == nil {
-						if err := json.Unmarshal(conditionBytes, &originalConditions); err == nil {
-							for _, condition := range originalConditions {
-								if condition.Operator == "dateRange" && condition.Field != "" {
-									hasDateRangeCondition = true
-									dateRangeField = condition.Field
-									break
-								}
+		if len(tblMap.CountQuery) > 0 {
+			if conditions, ok := tblMap.CountQuery["conditions"]; ok {
+				conditionBytes, err := json.Marshal(conditions)
+				if err == nil {
+					if err := json.Unmarshal(conditionBytes, &originalConditions); err == nil {
+						for _, condition := range originalConditions {
+							if condition.Operator == "dateRange" && condition.Field != "" {
+								hasDateRangeCondition = true
+								dateRangeField = condition.Field
+								break
 							}
 						}
 					}
 				}
 			}
+		}
 
-			if !hasDateRangeCondition {
-				continue
-			}
-			if !ok {
-				// The reason is in the log.
-				counts = append(counts, DailyCount{
-					TaskID: sc.ID,
-					Source: srcDBName + "." + tblMap.SourceTable, Target: tgtDBName + "." + tblMap.TargetTable,
-					SourceCount: -1, TargetCount: -1,
-				})
-				continue
-			}
-
-			log.Infof("[Monitor] Processing daily summary for dateRange table: %s (field: %s, total conditions: %d)",
-				tblMap.SourceTable, dateRangeField, len(originalConditions))
-
-			// Create yesterday's query conditions based on original conditions
-			// Replace dateRange value from "daily" to "yesterday", keep all other conditions
-			var yesterdayConditions []domain.CountCondition
-			for _, condition := range originalConditions {
-				if condition.Operator == "dateRange" && condition.Field == dateRangeField {
-					// Replace dateRange value with "yesterday"
-					yesterdayConditions = append(yesterdayConditions, domain.CountCondition{
-						Field:    condition.Field,
-						Operator: condition.Operator,
-						Table:    condition.Table,
-						Value:    "yesterday", // Custom value for yesterday
-					})
-				} else {
-					// Keep other conditions as is
-					yesterdayConditions = append(yesterdayConditions, condition)
-				}
-			}
-
-			yesterdayQuery := &domain.CountQuery{
-				Conditions: yesterdayConditions,
-			}
-
-			// Log the conditions being used for yesterday's query for debugging
-			if len(yesterdayConditions) > 1 {
-				conditionDetails := make([]string, len(yesterdayConditions))
-				for i, cond := range yesterdayConditions {
-					conditionDetails[i] = fmt.Sprintf("%s %s %v", cond.Field, cond.Operator, cond.Value)
-				}
-				log.Debugf("[Monitor] Yesterday query conditions for %s: [%s]",
-					tblMap.SourceTable, strings.Join(conditionDetails, ", "))
-			}
-
-			queryCounter := NewQueryCounterWithYesterdaySupport(log, yesterdayStart, yesterdayEnd)
-
-			srcCount, err := queryCounter.CountMongoDBDocuments(ctx, srcClient, srcDBName, tblMap.SourceTable, yesterdayQuery)
-			if err != nil {
-				log.WithError(err).WithFields(logrus.Fields{
-					"sync_task_id": sc.ID,
-					"db_type":      dbType,
-					"src_db":       srcDBName,
-					"src_coll":     tblMap.SourceTable,
-					"date_field":   dateRangeField,
-					"operation":    "yesterday_source_count",
-				}).Error("Failed to get yesterday's source collection count")
-				srcCount = -1
-			}
-
-			tgtCount, err := queryCounter.CountMongoDBDocuments(ctx, tgtClient, tgtDBName, tblMap.TargetTable,
-				forTarget(yesterdayQuery, tblMap.SourceTable, tblMap.TargetTable))
-			if err != nil {
-				log.WithError(err).WithFields(logrus.Fields{
-					"sync_task_id": sc.ID,
-					"db_type":      dbType,
-					"tgt_db":       tgtDBName,
-					"tgt_coll":     tblMap.TargetTable,
-					"date_field":   dateRangeField,
-					"operation":    "yesterday_target_count",
-				}).Error("Failed to get yesterday's target collection count")
-				tgtCount = -1
-			}
-
-			syncedCount := tgtCount
-			if srcCount >= 0 && tgtCount >= 0 {
-				// For daily sync, synced count is typically the target count
-				// as we're measuring how many records were successfully synced
-				syncedCount = tgtCount
-			}
-
-			// Log the daily summary with special format for GCP Logging alerts
-			log.WithFields(logrus.Fields{
-				"sync_task_id":        sc.ID,
-				"db_type":             dbType,
-				"src_db":              srcDBName,
-				"src_coll":            tblMap.SourceTable,
-				"src_yesterday_count": srcCount,
-				"tgt_db":              tgtDBName,
-				"tgt_coll":            tblMap.TargetTable,
-				"tgt_yesterday_count": tgtCount,
-				"synced_yesterday":    syncedCount,
-				"date_field":          dateRangeField,
-				"yesterday_date":      yesterdayStart.Format("2006-01-02"),
-				"monitor_action":      "daily_sync_summary",
-			}).Info("daily_sync_summary")
-
-			log.Infof("[Monitor] Daily summary: Task %d, Table %s.%s -> %s.%s, "+
-				"Yesterday (%s): Source=%d, Target=%d, Synced=%d (field: %s)",
-				sc.ID, srcDBName, tblMap.SourceTable, tgtDBName, tblMap.TargetTable,
-				yesterdayStart.Format("2006-01-02"), srcCount, tgtCount, syncedCount, dateRangeField)
-
+		if !hasDateRangeCondition {
+			continue
+		}
+		if !ok {
+			// The reason is in the log.
 			counts = append(counts, DailyCount{
 				TaskID: sc.ID,
 				Source: srcDBName + "." + tblMap.SourceTable, Target: tgtDBName + "." + tblMap.TargetTable,
-				SourceCount: srcCount, TargetCount: tgtCount,
+				SourceCount: -1, TargetCount: -1,
 			})
+			continue
 		}
+
+		log.Infof("[Monitor] Processing daily summary for dateRange table: %s (field: %s, total conditions: %d)",
+			tblMap.SourceTable, dateRangeField, len(originalConditions))
+
+		// Create yesterday's query conditions based on original conditions
+		// Replace dateRange value from "daily" to "yesterday", keep all other conditions
+		var yesterdayConditions []domain.CountCondition
+		for _, condition := range originalConditions {
+			if condition.Operator == "dateRange" && condition.Field == dateRangeField {
+				// Replace dateRange value with "yesterday"
+				yesterdayConditions = append(yesterdayConditions, domain.CountCondition{
+					Field:    condition.Field,
+					Operator: condition.Operator,
+					Table:    condition.Table,
+					Value:    "yesterday", // Custom value for yesterday
+				})
+			} else {
+				// Keep other conditions as is
+				yesterdayConditions = append(yesterdayConditions, condition)
+			}
+		}
+
+		yesterdayQuery := &domain.CountQuery{
+			Conditions: yesterdayConditions,
+		}
+
+		// Log the conditions being used for yesterday's query for debugging
+		if len(yesterdayConditions) > 1 {
+			log.Debugf("[Monitor] Yesterday query conditions for %s: %v",
+				tblMap.SourceTable, yesterdayConditions)
+		}
+
+		queryCounter := NewQueryCounterWithYesterdaySupport(log, yesterdayStart, yesterdayEnd)
+
+		srcCount, err := queryCounter.CountMongoDBDocuments(ctx, srcClient, srcDBName, tblMap.SourceTable, yesterdayQuery)
+		if err != nil {
+			log.WithError(err).WithFields(logrus.Fields{
+				"sync_task_id": sc.ID,
+				"db_type":      dbType,
+				"src_db":       srcDBName,
+				"src_coll":     tblMap.SourceTable,
+				"date_field":   dateRangeField,
+				"operation":    "yesterday_source_count",
+			}).Error("Failed to get yesterday's source collection count")
+			srcCount = -1
+		}
+
+		tgtCount, err := queryCounter.CountMongoDBDocuments(ctx, tgtClient, tgtDBName, tblMap.TargetTable,
+			forTarget(yesterdayQuery, tblMap.SourceTable, tblMap.TargetTable))
+		if err != nil {
+			log.WithError(err).WithFields(logrus.Fields{
+				"sync_task_id": sc.ID,
+				"db_type":      dbType,
+				"tgt_db":       tgtDBName,
+				"tgt_coll":     tblMap.TargetTable,
+				"date_field":   dateRangeField,
+				"operation":    "yesterday_target_count",
+			}).Error("Failed to get yesterday's target collection count")
+			tgtCount = -1
+		}
+
+		syncedCount := tgtCount
+		if srcCount >= 0 && tgtCount >= 0 {
+			// For daily sync, synced count is typically the target count
+			// as we're measuring how many records were successfully synced
+			syncedCount = tgtCount
+		}
+
+		// Log the daily summary with special format for GCP Logging alerts
+		log.WithFields(logrus.Fields{
+			"sync_task_id":        sc.ID,
+			"db_type":             dbType,
+			"src_db":              srcDBName,
+			"src_coll":            tblMap.SourceTable,
+			"src_yesterday_count": srcCount,
+			"tgt_db":              tgtDBName,
+			"tgt_coll":            tblMap.TargetTable,
+			"tgt_yesterday_count": tgtCount,
+			"synced_yesterday":    syncedCount,
+			"date_field":          dateRangeField,
+			"yesterday_date":      yesterdayStart.Format("2006-01-02"),
+			"monitor_action":      "daily_sync_summary",
+		}).Info("daily_sync_summary")
+
+		log.Infof("[Monitor] Daily summary: Task %d, Table %s.%s -> %s.%s, "+
+			"Yesterday (%s): Source=%d, Target=%d, Synced=%d (field: %s)",
+			sc.ID, srcDBName, tblMap.SourceTable, tgtDBName, tblMap.TargetTable,
+			yesterdayStart.Format("2006-01-02"), srcCount, tgtCount, syncedCount, dateRangeField)
+
+		counts = append(counts, DailyCount{
+			TaskID: sc.ID,
+			Source: srcDBName + "." + tblMap.SourceTable, Target: tgtDBName + "." + tblMap.TargetTable,
+			SourceCount: srcCount, TargetCount: tgtCount,
+		})
 	}
 	return counts
 }

@@ -255,6 +255,7 @@ func TestAFailureIsSummedUp(t *testing.T) {
 		"back up task 1: a: external MySQL export failed: mysqldump failed: exit status 2: Access denied for user 'a' (using password: YES)": "MySQL export: access denied",
 		"back up task 1: a: external mongoexport failed: mongoexport failed: exit status 1, output: ":                                        "MongoDB export, see the log",
 		"back up task 1: a: external GCS upload failed: gsutil upload failed: exit status 1, output: AccessDeniedException: 403":             "upload: access denied",
+		"back up task 1: a: the job's MySQL address cannot be used: it has to be host:port":                                                  "the address is not host:port",
 		"no table was selected for backup": "no table was selected",
 		// The cause of the second table is not that of the first.
 		"back up task 1: a: external zip failed: zip failed: exit status 9, output: \nb: external mongoexport failed: connection refused": "compression, see the log",

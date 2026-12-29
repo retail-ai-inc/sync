@@ -223,7 +223,8 @@ func (a *Applier) applySchemaChange(ctx context.Context, event *domain.Event) er
 		}
 		return nil
 	}
-	return fmt.Errorf("apply %s: %w", change.Describe, err)
+	// An index the documents do not allow is refused with the values of one.
+	return fmt.Errorf("apply %s: %w", change.Describe, WithoutValues(err, nil, nil))
 }
 
 // alreadyInPlace reports whether a schema change failed because it had been made

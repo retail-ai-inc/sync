@@ -1,6 +1,7 @@
 package replicationhttp
 
 import (
+	"bytes"
 	"github.com/retail-ai-inc/sync/internal/replication/domain"
 	"net/http"
 	"net/http/httptest"
@@ -8,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/retail-ai-inc/sync/internal/platform/sqlite/sqlitetest"
+	"github.com/sirupsen/logrus"
 
 	_ "github.com/mattn/go-sqlite3"
 )
@@ -18,7 +20,16 @@ func TestSyncListHandlerReturnsTheTaskTable(t *testing.T) {
 	insertSyncTask(t, db, 0, `{"type":"mongodb"}`)
 
 	rec := httptest.NewRecorder()
+	// A mapping can hold the values that its rows are counted by.
+	var logged bytes.Buffer
+	previous, level := logrus.StandardLogger().Out, logrus.GetLevel()
+	logrus.SetOutput(&logged)
+	logrus.SetLevel(logrus.DebugLevel)
+	t.Cleanup(func() { logrus.SetOutput(previous); logrus.SetLevel(level) })
 	SyncListHandler(rec, httptest.NewRequest(http.MethodGet, "/sync", nil))
+	if strings.Contains(logged.String(), "mappings") {
+		t.Errorf("the log holds the tasks: %s", logged.String())
+	}
 
 	resp := decodeEnvelope(t, rec)
 	if resp["success"] != true {

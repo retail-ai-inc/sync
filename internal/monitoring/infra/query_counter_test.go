@@ -29,7 +29,9 @@ func TestFormatValue(t *testing.T) {
 		want  string
 	}{
 		{"time becomes ISODate", ts, `ISODate("2026-08-21T13:45:30.000Z")`},
-		{"string is quoted", "active", `"active"`},
+		{"a text is not shown", "active", `"***"`},
+		{"a number in a text is", "42", `"42"`},
+		{"each of a list", bson.A{int64(7), "active"}, `[7, "***"]`},
 		{"int", 42, "42"},
 		{"int64", int64(42), "42"},
 		{"float", 1.5, "1.5"},
@@ -56,7 +58,7 @@ func TestFormatFilterCondition(t *testing.T) {
 		value interface{}
 		want  string
 	}{
-		{"scalar equality", "status", "active", `status: "active"`},
+		{"scalar equality", "status", "active", `status: "***"`},
 		{"numeric equality", "count", 3, "count: 3"},
 		{
 			"gte with a time renders as ISODate",
@@ -70,7 +72,7 @@ func TestFormatFilterCondition(t *testing.T) {
 			"created_at", bson.M{"$lt": ts},
 			`created_at: {$lt: ISODate("2026-08-21T00:00:00.000Z")}`,
 		},
-		{"ne", "status", bson.M{"$ne": "deleted"}, `status: {$ne: "deleted"}`},
+		{"ne", "status", bson.M{"$ne": "deleted"}, `status: {$ne: "***"}`},
 		{"unknown operator passes through", "n", bson.M{"$in": 1}, "n: {$in: 1}"},
 	}
 
@@ -113,7 +115,7 @@ func TestBuildReadableQueryString(t *testing.T) {
 
 	t.Run("single condition", func(t *testing.T) {
 		got := qc.buildReadableQueryString("users", bson.M{"status": "active"})
-		if want := `db.users.countDocuments({status: "active"})`; got != want {
+		if want := `db.users.countDocuments({status: "***"})`; got != want {
 			t.Errorf("got %q, want %q", got, want)
 		}
 	})
@@ -125,7 +127,7 @@ func TestBuildReadableQueryString(t *testing.T) {
 		})
 		// Map iteration order is unspecified, so check the parts rather than
 		// the exact string.
-		for _, part := range []string{`status: "active"`, "count: 3"} {
+		for _, part := range []string{`status: "***"`, "count: 3"} {
 			if !strings.Contains(got, part) {
 				t.Errorf("query %q is missing %q", got, part)
 			}

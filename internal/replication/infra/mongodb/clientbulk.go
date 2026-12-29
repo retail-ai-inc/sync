@@ -25,6 +25,7 @@ type clientBulkSupport struct{ unsupported atomic.Bool }
 // its updates addressed were there to be written.
 func (a *Applier) writeRunAsOne(ctx context.Context, run []*domain.Event) (int, int64, error) {
 	writes := make([]mongo.ClientBulkWrite, 0, len(run))
+	sent := make([]*domain.Event, 0, len(run))
 	for _, event := range run {
 		if pending, ok := event.Payload.(*fullDocumentRead); ok {
 			// The applier resolves these before writing, so one here means the
@@ -47,6 +48,7 @@ func (a *Applier) writeRunAsOne(ctx context.Context, run []*domain.Event) (int, 
 			Collection: a.targetFor(event.NS.Object),
 			Model:      clientModel,
 		})
+		sent = append(sent, event)
 	}
 	if len(writes) == 0 {
 		return 0, 0, nil
@@ -56,8 +58,12 @@ func (a *Applier) writeRunAsOne(ctx context.Context, run []*domain.Event) (int, 
 	// be unordered, on the grounds that no document appears twice in a run so the
 	// server could apply them in any order.
 	result, err := a.Client.BulkWrite(ctx, writes, options.ClientBulkWrite().SetOrdered(true))
-	if err != nil {
+	if lacksClientBulkWrite(err) {
+		// As it is, because the caller goes by the words too.
 		return 1, 0, err
+	}
+	if err != nil {
+		return 1, 0, WithoutValues(err, sent, a.Name)
 	}
 	return 1, result.MatchedCount + result.UpsertedCount, nil
 }
